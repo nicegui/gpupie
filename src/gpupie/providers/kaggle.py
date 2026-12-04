@@ -122,7 +122,7 @@ class KaggleCredentials:
     username: str
     key: str | None = None
     api_token: str | None = None
-    source: Literal["env_key", "env_token", "kaggle_json"] = "env_key"
+    source: Literal["env_key", "env_token", "kaggle_json", "access_token"] = "env_key"
 
 
 @dataclass(frozen=True)
@@ -221,6 +221,16 @@ def resolve_kaggle_credentials(
         if json_token:
             resolved_user = json_username or env_username or (default_username or "").strip() or "gpupie"
             return KaggleCredentials(username=resolved_user, api_token=json_token, source="kaggle_json")
+
+    token_file = Path(kaggle_json_path).expanduser().parent / "access_token"
+    try:
+        if token_file.is_file():
+            file_token = token_file.read_text(encoding="utf-8").strip()
+            if file_token:
+                resolved_user = json_username or env_username or (default_username or "").strip() or "gpupie"
+                return KaggleCredentials(username=resolved_user, api_token=file_token, source="access_token")
+    except OSError:
+        pass
 
     return None
 
