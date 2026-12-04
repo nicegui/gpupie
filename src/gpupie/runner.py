@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from gpupie.bootstrap import build_bootstrap_wrapper_cmd, parse_bootstrap_config
 from gpupie.checkpoint import build_checkpoint_wrapper_cmd, parse_checkpoint_config
 from gpupie.classifier import classify_failure
 from gpupie.ledger import Ledger
@@ -26,9 +28,11 @@ from gpupie.models import (
     utc_now,
 )
 from gpupie.router import Router
+from gpupie.telemetry_advisor import WebhookNotifier, check_low_pool_alerts
 
 DEFAULT_OUTPUTS_ROOT = Path.home() / ".local" / "share" / "gpupie" / "outputs"
 DEFAULT_HEARTBEAT_INTERVAL_SEC = 30.0
+ALERT_DEDUP_WINDOW_SEC = 6 * 3600
 
 
 def _extract_telemetry(status: AttemptStatus) -> dict[str, float | None]:
@@ -49,6 +53,7 @@ class JobRunner:
         poll_interval_sec: float = 0.05,
         max_attempts: int = 8,
         default_lease_ttl_sec: int = 1800,
+        notifier: WebhookNotifier | None = None,
     ) -> None:
         self.router = router
         self.ledger = ledger
@@ -57,11 +62,91 @@ class JobRunner:
         self.poll_interval_sec = poll_interval_sec
         self.max_attempts = max_attempts
         self.default_lease_ttl_sec = default_lease_ttl_sec
+        self.notifier = notifier if notifier is not None else WebhookNotifier()
         self._lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_handles: dict[str, tuple[str, Handle]] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._warm_leases: dict[tuple[str, str], list[Lease]] = {}
+        self._alert_sent_at: dict[str, datetime] = {}
+
+    def _notify_dedup(
+        self,
+        key: str,
+        event: str,
+        text: str,
+        data: dict[str, Any] | None = None,
+        *,
+        window_sec: float = ALERT_DEDUP_WINDOW_SEC,
+        now: datetime | None = None,
+    ) -> bool:
+        ts = now or utc_now()
+        with self._lock:
+            last_sent = self._alert_sent_at.get(key)
+            if last_sent is not None and (ts - last_sent).total_seconds() < window_sec:
+                return False
+        sent = self.notifier.notify(event, text, data)
+        if sent:
+            with self._lock:
+                self._alert_sent_at[key] = ts
+        return sent
+
+    def _notify_idle_gpu(
+        self,
+        spec: JobSpec,
+        telemetry_advice: dict[str, Any],
+        now: datetime | None = None,
+    ) -> bool:
+        workload_sig = str(telemetry_advice.get("workload_sig") or spec.job_id)
+        raw_warnings = telemetry_advice.get("warnings")
+        detail = (
+            "; ".join(str(item) for item in raw_warnings)
+            if isinstance(raw_warnings, list) and raw_warnings
+            else "low GPU utilization detected"
+        )
+        text = f"[gpupie] idle GPU detected for workload={workload_sig} (job={spec.job_id}): {detail}"
+        return self._notify_dedup(
+            f"idle_gpu:{workload_sig}",
+            "idle_gpu",
+            text,
+            data={"job_id": spec.job_id, **telemetry_advice},
+            now=now,
+        )
+
+    def _notify_completion(self, spec: JobSpec, result: RunResult) -> bool:
+        if spec.extra.get("notify") is not True and os.environ.get("GPUPIE_NOTIFY_ALL") != "1":
+            return False
+        last = result.attempts[-1] if result.attempts else None
+        provider = last.provider if last is not None else "none"
+        sku = last.sku if last is not None else "none"
+        elapsed_sec = sum(attempt.elapsed_sec for attempt in result.attempts)
+        cost_units = sum(attempt.cost_units for attempt in result.attempts)
+        gpu_util_avg = last.gpu_util_avg if last is not None else None
+        gpu_str = f"{gpu_util_avg:.1f}%" if gpu_util_avg is not None else "n/a"
+        parts = [
+            f"[gpupie] job {result.job_id} {result.status}",
+            f"{provider}/{sku}",
+            f"elapsed={elapsed_sec:.1f}s",
+            f"cost={cost_units:.4f}",
+            f"gpu_util_avg={gpu_str}",
+        ]
+        if result.failure is not None:
+            parts.append(f"failure={result.failure.value}")
+        return self.notifier.notify(
+            "job_completed",
+            " | ".join(parts),
+            data={
+                "job_id": result.job_id,
+                "status": result.status,
+                "provider": provider,
+                "sku": sku,
+                "elapsed_sec": elapsed_sec,
+                "cost_units": cost_units,
+                "metered": dict(result.metered),
+                "gpu_util_avg": gpu_util_avg,
+                "failure": result.failure.value if result.failure is not None else None,
+            },
+        )
 
     def warm_leases(self, now: datetime | None = None) -> list[Lease]:
         ts = now or utc_now()
@@ -322,6 +407,9 @@ class JobRunner:
                 effective_update["checkpointable"] = True
             effective_spec = spec.model_copy(update=effective_update)
             plan = self.router.explain(effective_spec, now=now)
+            telemetry_advice = plan.extra.get("telemetry_advice")
+            if isinstance(telemetry_advice, dict) and telemetry_advice.get("idle_gpu_detected") is True:
+                self._notify_idle_gpu(spec, telemetry_advice, now=now)
             quotes = [q for q in plan.quotes if (q.provider, q.sku) not in excluded_skus]
             if not quotes:
                 failure = last_failure or FailureClass.CAPACITY
@@ -335,6 +423,7 @@ class JobRunner:
                     extra={"rejects": [r.model_dump(mode="json") for r in plan.rejects]},
                 )
                 self.ledger.update_job(spec.job_id, JobState.FAILED, result=result)
+                self._notify_completion(spec, result)
                 return result
 
             quote = quotes[0]
@@ -359,13 +448,19 @@ class JobRunner:
 
             attempt_extra: dict[str, Any] = {**effective_spec.extra, "_sku": quote.sku, "_pool": quote.pool}
             attempt_update: dict[str, Any] = {"extra": attempt_extra}
+            entry_cmd = list(effective_spec.entry)
             if ckpt_cfg is not None:
                 existing_env = attempt_extra.get("env")
                 merged_env = dict(existing_env) if isinstance(existing_env, dict) else {}
                 merged_env["MAGPIE_CKPT_REMOTE"] = ckpt_cfg.remote_uri
                 attempt_extra["env"] = merged_env
                 attempt_update["checkpointable"] = True
-                attempt_update["entry"] = build_checkpoint_wrapper_cmd(list(effective_spec.entry), ckpt_cfg)
+                entry_cmd = build_checkpoint_wrapper_cmd(entry_cmd, ckpt_cfg)
+            bootstrap_cfg = parse_bootstrap_config(effective_spec, provider_name=quote.provider)
+            if bootstrap_cfg is not None:
+                entry_cmd = build_bootstrap_wrapper_cmd(entry_cmd, bootstrap_cfg)
+            if ckpt_cfg is not None or bootstrap_cfg is not None:
+                attempt_update["entry"] = entry_cmd
             attempt_spec = effective_spec.model_copy(update=attempt_update)
             started_at = now or utc_now()
             handle: Handle | None = None
@@ -493,6 +588,7 @@ class JobRunner:
                         log_tail=log_tail,
                     )
                     self.ledger.update_job(spec.job_id, JobState.OK, result=result)
+                    self._notify_completion(spec, result)
                     return result
 
                 self._discard_lease(provider, borrowed_lease, handle)
@@ -584,6 +680,7 @@ class JobRunner:
             log_tail=last_log_tail,
         )
         self.ledger.update_job(spec.job_id, JobState.FAILED, result=result)
+        self._notify_completion(spec, result)
         return result
 
     def _handle_failure(
@@ -697,6 +794,20 @@ class QueueScheduler:
                 except Exception as exc:
                     reconciled[provider.name] = 0
                     errors[f"reconcile:{provider.name}"] = str(exc)
+
+            for alert in check_low_pool_alerts(self.runner.ledger.list_pools()):
+                pool_name = str(alert["pool"])
+                pct = float(alert["remaining_ratio"]) * 100.0
+                text = (
+                    f"[gpupie] low pool quota pool={pool_name} ({alert['provider']}): "
+                    f"{alert['remaining']}/{alert['effective_granted']} {alert['unit']} ({pct:.1f}% remaining)"
+                )
+                self.runner._notify_dedup(
+                    f"low_pool:{pool_name}",
+                    "low_pool_quota",
+                    text,
+                    data=alert,
+                )
 
         queued_specs = self.runner.ledger.list_queued_jobs(limit=self.max_dispatch_per_tick)
         for spec in queued_specs:
