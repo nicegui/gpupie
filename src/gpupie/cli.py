@@ -21,7 +21,7 @@ from gpupie.service import (
     uninstall_service,
 )
 from gpupie.smoke import run_provider_smoke
-from gpupie.web import create_server
+from gpupie.web import create_server, reap_all_providers
 
 
 def _load_spec_from_args(args: argparse.Namespace) -> JobSpec:
@@ -109,6 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("job_id", type=str)
 
     sub.add_parser("quota")
+    sub.add_parser("reap")
 
     p_explain = sub.add_parser("explain")
     _add_spec_flags(p_explain)
@@ -186,6 +187,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "quota":
         _print_json(tools.gpu_quota())
         return 0
+
+    if args.command == "reap":
+        payload = reap_all_providers(rt)
+        _print_json(payload)
+        return 0 if not payload.get("errors") else 1
 
     if args.command == "explain":
         spec = _load_spec_from_args(args)

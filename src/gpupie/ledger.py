@@ -45,6 +45,16 @@ def _iso_to_dt(value: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _is_pid_dead(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
     if db_path is not None:
         return Path(db_path).expanduser()
@@ -120,6 +130,9 @@ class Ledger:
                     elapsed_sec REAL NOT NULL DEFAULT 0.0,
                     cost_units REAL NOT NULL DEFAULT 0.0,
                     log_tail TEXT NOT NULL DEFAULT '',
+                    gpu_util_avg REAL,
+                    vram_peak_gb REAL,
+                    cpu_util_avg REAL,
                     extra_json TEXT NOT NULL DEFAULT '{}',
                     PRIMARY KEY (job_id, attempt)
                 );
@@ -154,6 +167,8 @@ class Ledger:
                     attempt INTEGER NOT NULL,
                     handle_id TEXT NOT NULL,
                     acquired_at TEXT NOT NULL,
+                    pid INTEGER,
+                    heartbeat_at TEXT,
                     PRIMARY KEY (provider, job_id, attempt)
                 );
 
@@ -164,6 +179,28 @@ class Ledger:
                 );
                 """
             )
+            self._migrate_schema(conn)
+
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        migrations: dict[str, list[tuple[str, str]]] = {
+            "active_slots": [
+                ("pid", "INTEGER"),
+                ("heartbeat_at", "TEXT"),
+            ],
+            "attempts": [
+                ("gpu_util_avg", "REAL"),
+                ("vram_peak_gb", "REAL"),
+                ("cpu_util_avg", "REAL"),
+            ],
+        }
+        for table, columns in migrations.items():
+            existing = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_type in columns:
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
 
     def _row_to_pool(self, row: sqlite3.Row) -> Pool:
         return Pool(
@@ -385,6 +422,8 @@ class Ledger:
     ) -> bool:
         if limit <= 0:
             return False
+        now_iso = _dt_to_iso(utc_now())
+        pid = os.getpid()
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
@@ -400,10 +439,10 @@ class Ledger:
                     conn.execute(
                         """
                         UPDATE active_slots
-                        SET handle_id = ?, acquired_at = ?
+                        SET handle_id = ?, acquired_at = ?, pid = ?, heartbeat_at = ?
                         WHERE provider = ? AND job_id = ? AND attempt = ?
                         """,
-                        (handle_id, _dt_to_iso(utc_now()), provider, job_id, attempt),
+                        (handle_id, now_iso, pid, now_iso, provider, job_id, attempt),
                     )
                     conn.execute("COMMIT;")
                     return True
@@ -416,13 +455,124 @@ class Ledger:
                     return False
                 conn.execute(
                     """
-                    INSERT INTO active_slots (provider, job_id, attempt, handle_id, acquired_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO active_slots (provider, job_id, attempt, handle_id, acquired_at, pid, heartbeat_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (provider, job_id, attempt, handle_id, _dt_to_iso(utc_now())),
+                    (provider, job_id, attempt, handle_id, now_iso, pid, now_iso),
                 )
                 conn.execute("COMMIT;")
                 return True
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+        finally:
+            conn.close()
+
+    def heartbeat_slot(
+        self,
+        provider: str,
+        job_id: str,
+        attempt: int,
+        now: datetime | None = None,
+    ) -> None:
+        now_iso = _dt_to_iso(now or utc_now())
+        with self._connection() as conn:
+            conn.execute(
+                """
+                UPDATE active_slots
+                SET heartbeat_at = ?
+                WHERE provider = ? AND job_id = ? AND attempt = ?
+                """,
+                (now_iso, provider, job_id, attempt),
+            )
+
+    def reap_stale_slots(
+        self,
+        pending_timeout_sec: int = 300,
+        heartbeat_timeout_sec: int = 600,
+        check_pid: bool = True,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        ts = now or utc_now()
+        ts_iso = _dt_to_iso(ts)
+        reaped: list[dict[str, Any]] = []
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=30000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                rows = conn.execute("SELECT * FROM active_slots").fetchall()
+                for row in rows:
+                    reason: str | None = None
+                    pid_val = row["pid"]
+                    acquired_dt = _iso_to_dt(row["acquired_at"])
+                    heartbeat_dt = _iso_to_dt(row["heartbeat_at"]) or acquired_dt
+                    handle_id = str(row["handle_id"] or "")
+
+                    if check_pid and pid_val is not None and int(pid_val) > 0 and _is_pid_dead(int(pid_val)):
+                        reason = "dead_pid"
+                    elif (
+                        handle_id.startswith("pending-")
+                        and acquired_dt is not None
+                        and (ts - acquired_dt).total_seconds() > pending_timeout_sec
+                    ):
+                        reason = "pending_timeout"
+                    elif (
+                        heartbeat_dt is not None
+                        and (ts - heartbeat_dt).total_seconds() > heartbeat_timeout_sec
+                    ):
+                        reason = "heartbeat_timeout"
+
+                    if reason is None:
+                        continue
+
+                    conn.execute(
+                        "DELETE FROM active_slots WHERE provider = ? AND job_id = ? AND attempt = ?",
+                        (row["provider"], row["job_id"], row["attempt"]),
+                    )
+                    job_row = conn.execute(
+                        "SELECT state FROM jobs WHERE job_id = ?",
+                        (row["job_id"],),
+                    ).fetchone()
+                    if job_row is not None and job_row["state"] == JobState.RUNNING.value:
+                        fail_result = RunResult(
+                            job_id=row["job_id"],
+                            status="failed",
+                            failure=FailureClass.INFRA_TRANSIENT,
+                            log_tail="stale slot reaped",
+                            extra={"error": "stale slot reaped", "reap_reason": reason},
+                        )
+                        conn.execute(
+                            """
+                            UPDATE jobs
+                            SET state = ?, result_json = COALESCE(result_json, ?), updated_at = ?
+                            WHERE job_id = ? AND state = ?
+                            """,
+                            (
+                                JobState.FAILED.value,
+                                fail_result.model_dump_json(),
+                                ts_iso,
+                                row["job_id"],
+                                JobState.RUNNING.value,
+                            ),
+                        )
+                    reaped.append(
+                        {
+                            "provider": row["provider"],
+                            "job_id": row["job_id"],
+                            "attempt": row["attempt"],
+                            "handle_id": handle_id,
+                            "pid": pid_val,
+                            "acquired_at": row["acquired_at"],
+                            "heartbeat_at": row["heartbeat_at"],
+                            "reason": reason,
+                        }
+                    )
+                conn.execute("COMMIT;")
+                return reaped
             except BaseException:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
@@ -538,6 +688,62 @@ class Ledger:
                 "updated_at": _iso_to_dt(row["updated_at"]),
             }
 
+    def list_queued_jobs(self, limit: int = 20) -> list[JobSpec]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT spec_json FROM jobs WHERE state = ? ORDER BY created_at ASC LIMIT ?",
+                (JobState.QUEUED.value, limit),
+            ).fetchall()
+            return [JobSpec.model_validate_json(row["spec_json"]) for row in rows]
+
+    def claim_queued_job(self, job_id: str) -> bool:
+        ts_iso = _dt_to_iso(utc_now())
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=30000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cursor = conn.execute(
+                    """
+                    UPDATE jobs
+                    SET state = ?, updated_at = ?
+                    WHERE job_id = ? AND state = ?
+                    """,
+                    (JobState.RUNNING.value, ts_iso, job_id, JobState.QUEUED.value),
+                )
+                claimed = cursor.rowcount == 1
+                conn.execute("COMMIT;")
+                return claimed
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+        finally:
+            conn.close()
+
+    def _row_to_attempt(self, row: sqlite3.Row) -> AttemptRecord:
+        return AttemptRecord(
+            job_id=row["job_id"],
+            attempt=row["attempt"],
+            provider=row["provider"],
+            sku=row["sku"],
+            pool=row["pool"],
+            state=AttemptState(row["state"]),
+            exit_code=row["exit_code"],
+            failure=FailureClass(row["failure"]) if row["failure"] else None,
+            started_at=_iso_to_dt(row["started_at"]) or utc_now(),
+            finished_at=_iso_to_dt(row["finished_at"]),
+            elapsed_sec=row["elapsed_sec"],
+            cost_units=row["cost_units"],
+            log_tail=row["log_tail"],
+            gpu_util_avg=row["gpu_util_avg"],
+            vram_peak_gb=row["vram_peak_gb"],
+            cpu_util_avg=row["cpu_util_avg"],
+            extra=json.loads(row["extra_json"] or "{}"),
+        )
+
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._connection() as conn:
             rows = conn.execute(
@@ -554,24 +760,7 @@ class Ledger:
             ).fetchall()
             attempts_by_job: dict[str, list[AttemptRecord]] = {jid: [] for jid in job_ids}
             for arow in attempt_rows:
-                attempts_by_job[arow["job_id"]].append(
-                    AttemptRecord(
-                        job_id=arow["job_id"],
-                        attempt=arow["attempt"],
-                        provider=arow["provider"],
-                        sku=arow["sku"],
-                        pool=arow["pool"],
-                        state=AttemptState(arow["state"]),
-                        exit_code=arow["exit_code"],
-                        failure=FailureClass(arow["failure"]) if arow["failure"] else None,
-                        started_at=_iso_to_dt(arow["started_at"]) or utc_now(),
-                        finished_at=_iso_to_dt(arow["finished_at"]),
-                        elapsed_sec=arow["elapsed_sec"],
-                        cost_units=arow["cost_units"],
-                        log_tail=arow["log_tail"],
-                        extra=json.loads(arow["extra_json"] or "{}"),
-                    )
-                )
+                attempts_by_job[arow["job_id"]].append(self._row_to_attempt(arow))
             return [
                 {
                     "job_id": row["job_id"],
@@ -592,8 +781,8 @@ class Ledger:
                 INSERT INTO attempts (
                     job_id, attempt, provider, sku, pool, state, exit_code,
                     failure, started_at, finished_at, elapsed_sec, cost_units,
-                    log_tail, extra_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    log_tail, gpu_util_avg, vram_peak_gb, cpu_util_avg, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id, attempt) DO UPDATE SET
                     state = excluded.state,
                     exit_code = excluded.exit_code,
@@ -602,6 +791,9 @@ class Ledger:
                     elapsed_sec = excluded.elapsed_sec,
                     cost_units = excluded.cost_units,
                     log_tail = excluded.log_tail,
+                    gpu_util_avg = excluded.gpu_util_avg,
+                    vram_peak_gb = excluded.vram_peak_gb,
+                    cpu_util_avg = excluded.cpu_util_avg,
                     extra_json = excluded.extra_json
                 """,
                 (
@@ -618,6 +810,9 @@ class Ledger:
                     record.elapsed_sec,
                     record.cost_units,
                     record.log_tail,
+                    record.gpu_util_avg,
+                    record.vram_peak_gb,
+                    record.cpu_util_avg,
                     json.dumps(record.extra),
                 ),
             )
@@ -628,25 +823,21 @@ class Ledger:
                 "SELECT * FROM attempts WHERE job_id = ? ORDER BY attempt ASC",
                 (job_id,),
             ).fetchall()
-            return [
-                AttemptRecord(
-                    job_id=row["job_id"],
-                    attempt=row["attempt"],
-                    provider=row["provider"],
-                    sku=row["sku"],
-                    pool=row["pool"],
-                    state=AttemptState(row["state"]),
-                    exit_code=row["exit_code"],
-                    failure=FailureClass(row["failure"]) if row["failure"] else None,
-                    started_at=_iso_to_dt(row["started_at"]) or utc_now(),
-                    finished_at=_iso_to_dt(row["finished_at"]),
-                    elapsed_sec=row["elapsed_sec"],
-                    cost_units=row["cost_units"],
-                    log_tail=row["log_tail"],
-                    extra=json.loads(row["extra_json"] or "{}"),
-                )
-                for row in rows
-            ]
+            return [self._row_to_attempt(row) for row in rows]
+
+    def list_attempts(self, job_id: str | None = None, limit: int = 100) -> list[AttemptRecord]:
+        with self._connection() as conn:
+            if job_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM attempts WHERE job_id = ? ORDER BY attempt ASC LIMIT ?",
+                    (job_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM attempts ORDER BY started_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [self._row_to_attempt(row) for row in rows]
 
     def list_usage_events(self, job_id: str | None = None) -> list[UsageEvent]:
         with self._connection() as conn:

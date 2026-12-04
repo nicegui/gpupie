@@ -248,6 +248,7 @@ class AttemptStatus(BaseModel):
     provider_signal: str | None = None
     elapsed_sec: float = 0.0
     message: str = ""
+    telemetry: dict[str, float] = Field(default_factory=dict)
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -265,6 +266,9 @@ class AttemptRecord(BaseModel):
     elapsed_sec: float = 0.0
     cost_units: float = 0.0
     log_tail: str = ""
+    gpu_util_avg: float | None = None
+    vram_peak_gb: float | None = None
+    cpu_util_avg: float | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
 
 

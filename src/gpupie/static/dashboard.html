@@ -1308,6 +1308,31 @@ function renderJobsTable(jobs) {
   });
 }
 
+function isGpuSku(sku) {
+  const s = String(sku || "").toLowerCase();
+  if (!s) return false;
+  return !/(^|[-_])(cpu|none)($|[-_])/.test(s);
+}
+
+function renderAttemptTelemetry(attempt) {
+  const pills = [];
+  if (attempt.gpu_util_avg !== null && attempt.gpu_util_avg !== undefined) {
+    const util = Number(attempt.gpu_util_avg);
+    const lowGpu = util < 15 && isGpuSku(attempt.sku);
+    const cls = lowGpu ? "pill mono pill-warn" : "pill mono";
+    const label = lowGpu ? `GPU ${fmtNum(util, 1)}% (Low)` : `GPU ${fmtNum(util, 1)}%`;
+    const title = lowGpu ? ' title="Low GPU utilization (<15%) on GPU SKU"' : "";
+    pills.push(`<span class="${cls}"${title}>${esc(label)}</span>`);
+  }
+  if (attempt.vram_peak_gb !== null && attempt.vram_peak_gb !== undefined) {
+    pills.push(`<span class="pill mono">VRAM Peak ${fmtNum(attempt.vram_peak_gb, 2)} GB</span>`);
+  }
+  if (attempt.cpu_util_avg !== null && attempt.cpu_util_avg !== undefined) {
+    pills.push(`<span class="pill mono">CPU ${fmtNum(attempt.cpu_util_avg, 1)}%</span>`);
+  }
+  return pills.length ? `<div class="pill-row">${pills.join("")}</div>` : "";
+}
+
 function renderJobDrawer(detail) {
   const drawer = document.getElementById("job-drawer");
   if (!detail) {
@@ -1342,6 +1367,7 @@ function renderJobDrawer(detail) {
             <div class="drawer-cmd mono">
               Elapsed ${esc(fmtElapsed(a.elapsed_sec))} | Cost ${fmtNum(a.cost_units, 3)}${a.exit_code !== null && a.exit_code !== undefined ? ` | Exit ${a.exit_code}` : ""}${a.failure ? ` | Failure ${esc(a.failure)}` : ""}
             </div>
+            ${renderAttemptTelemetry(a)}
           </div>
         `).join("") : '<div class="empty-state">No attempts recorded yet.</div>'}
       </div>
@@ -1453,11 +1479,12 @@ async function handleReap() {
   try {
     const res = await apiJson("/api/reap", { method: "POST" });
     const total = Object.values(res.reaped || {}).reduce((acc, arr) => acc + arr.length, 0);
+    const slotTotal = Array.isArray(res.reaped_slots) ? res.reaped_slots.length : 0;
     const errCount = Object.keys(res.errors || {}).length;
     if (errCount > 0) {
-      showToast(`Reaped ${total} orphan(s) with ${errCount} provider error(s).`, "danger");
+      showToast(`Reaped ${slotTotal} stale slot(s) and ${total} orphan(s) with ${errCount} provider error(s).`, "danger");
     } else {
-      showToast(`Reaped ${total} orphan(s) across providers.`, "ok");
+      showToast(`Reaped ${slotTotal} stale slot(s) and ${total} orphan(s).`, "ok");
     }
     await refreshAll();
   } catch (err) {

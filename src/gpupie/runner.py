@@ -12,6 +12,7 @@ from gpupie.ledger import Ledger
 from gpupie.models import (
     AttemptRecord,
     AttemptState,
+    AttemptStatus,
     FailureClass,
     Handle,
     JobSpec,
@@ -26,6 +27,16 @@ from gpupie.models import (
 from gpupie.router import Router
 
 DEFAULT_OUTPUTS_ROOT = Path.home() / ".local" / "share" / "gpupie" / "outputs"
+DEFAULT_HEARTBEAT_INTERVAL_SEC = 30.0
+
+
+def _extract_telemetry(status: AttemptStatus) -> dict[str, float | None]:
+    raw = status.telemetry or {}
+    out: dict[str, float | None] = {}
+    for key in ("gpu_util_avg", "vram_peak_gb", "cpu_util_avg"):
+        val = raw.get(key)
+        out[key] = float(val) if val is not None else None
+    return out
 
 
 class JobRunner:
@@ -174,9 +185,10 @@ class JobRunner:
             )
         return None
 
-    def submit_async(self, spec: JobSpec) -> tuple[str, RoutingPlan]:
+    def submit_async(self, spec: JobSpec, *, create_job: bool = True) -> tuple[str, RoutingPlan]:
         plan = self.router.explain(spec)
-        self.ledger.create_job(spec, state=JobState.QUEUED)
+        if create_job:
+            self.ledger.create_job(spec, state=JobState.QUEUED)
         cancel_event = threading.Event()
         with self._lock:
             self._cancel_events[spec.job_id] = cancel_event
@@ -283,6 +295,7 @@ class JobRunner:
 
     def run(self, spec: JobSpec, now: datetime | None = None) -> RunResult:
         self.ledger.create_job(spec, state=JobState.RUNNING)
+        self.ledger.reap_stale_slots()
         with self._lock:
             cancel_event = self._cancel_events.setdefault(spec.job_id, threading.Event())
 
@@ -362,20 +375,32 @@ class JobRunner:
 
             try:
                 handle = provider.launch(attempt_spec, lease=borrowed_lease)
+                self.ledger.acquire_slot(
+                    provider=quote.provider,
+                    job_id=spec.job_id,
+                    attempt=attempt_num,
+                    handle_id=handle.remote_id,
+                    limit=slot_limit,
+                )
                 with self._lock:
                     self._active_handles[spec.job_id] = (quote.provider, handle)
 
+                last_heartbeat = time.monotonic()
                 status = provider.poll(handle)
                 while status.state in (AttemptState.PENDING, AttemptState.RUNNING):
                     if cancel_event.is_set():
                         provider.cancel(handle)
                         self._discard_lease(provider, borrowed_lease, handle)
                         return self._finalize_cancelled(spec.job_id, attempts, metered, provider.logs(handle, tail=200))
+                    if time.monotonic() - last_heartbeat >= DEFAULT_HEARTBEAT_INTERVAL_SEC:
+                        self.ledger.heartbeat_slot(quote.provider, spec.job_id, attempt_num)
+                        last_heartbeat = time.monotonic()
                     time.sleep(self.poll_interval_sec)
                     status = provider.poll(handle)
 
                 log_tail = provider.logs(handle, tail=200)
                 last_log_tail = log_tail
+                telemetry = _extract_telemetry(status)
 
                 setup_sec = sku_spec.setup_sec if sku_spec is not None else 0
                 units_per_hour = sku_spec.units_per_hour if sku_spec is not None else 0.0
@@ -440,6 +465,9 @@ class JobRunner:
                         elapsed_sec=status.elapsed_sec,
                         cost_units=cost_units,
                         log_tail=log_tail,
+                        gpu_util_avg=telemetry["gpu_util_avg"],
+                        vram_peak_gb=telemetry["vram_peak_gb"],
+                        cpu_util_avg=telemetry["cpu_util_avg"],
                     )
                     self.ledger.record_attempt(record)
                     attempts.append(record)
@@ -474,6 +502,9 @@ class JobRunner:
                     elapsed_sec=status.elapsed_sec,
                     cost_units=cost_units,
                     log_tail=log_tail,
+                    gpu_util_avg=telemetry["gpu_util_avg"],
+                    vram_peak_gb=telemetry["vram_peak_gb"],
+                    cpu_util_avg=telemetry["cpu_util_avg"],
                 )
                 self.ledger.record_attempt(record)
                 attempts.append(record)
@@ -601,3 +632,117 @@ class JobRunner:
         )
         self.ledger.update_job(job_id, JobState.CANCELLED, result=result)
         return result
+
+
+class QueueScheduler:
+    def __init__(
+        self,
+        runner: JobRunner,
+        *,
+        poll_interval_sec: float = 5.0,
+        reap_interval_sec: float = 60.0,
+        reconcile_interval_sec: float = 300.0,
+        max_dispatch_per_tick: int = 20,
+    ) -> None:
+        self.runner = runner
+        self.poll_interval_sec = poll_interval_sec
+        self.reap_interval_sec = reap_interval_sec
+        self.reconcile_interval_sec = reconcile_interval_sec
+        self.max_dispatch_per_tick = max_dispatch_per_tick
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def tick_once(
+        self,
+        reap_providers: bool = False,
+        reconcile_usage: bool = False,
+    ) -> dict[str, Any]:
+        reaped_slots = self.runner.ledger.reap_stale_slots()
+        reaped_orphans: dict[str, list[str]] = {}
+        reconciled: dict[str, int] = {}
+        dispatched: list[str] = []
+        errors: dict[str, str] = {}
+
+        if reap_providers:
+            for provider in self.runner.router.providers:
+                try:
+                    reaped_orphans[provider.name] = list(provider.reap_orphans())
+                except Exception as exc:
+                    reaped_orphans[provider.name] = []
+                    errors[f"reap:{provider.name}"] = str(exc)
+
+        if reconcile_usage:
+            for provider in self.runner.router.providers:
+                try:
+                    events = list(provider.reconcile_usage())
+                    recorded = 0
+                    for event in events:
+                        try:
+                            self.runner.ledger.record_usage(event)
+                            recorded += 1
+                        except Exception:
+                            pass
+                    reconciled[provider.name] = recorded
+                except Exception as exc:
+                    reconciled[provider.name] = 0
+                    errors[f"reconcile:{provider.name}"] = str(exc)
+
+        queued_specs = self.runner.ledger.list_queued_jobs(limit=self.max_dispatch_per_tick)
+        for spec in queued_specs:
+            try:
+                plan = self.runner.router.explain(spec)
+                if plan.selected is None:
+                    continue
+                if self.runner.ledger.claim_queued_job(spec.job_id):
+                    self.runner.submit_async(spec, create_job=False)
+                    dispatched.append(spec.job_id)
+            except Exception as exc:
+                errors[f"dispatch:{spec.job_id}"] = str(exc)
+
+        return {
+            "reaped_slots": reaped_slots,
+            "reaped_orphans": reaped_orphans,
+            "reconciled": reconciled,
+            "dispatched": dispatched,
+            "errors": errors,
+        }
+
+    def _loop(self) -> None:
+        last_reap = time.monotonic()
+        last_reconcile = time.monotonic()
+        while not self._stop_event.is_set():
+            now_mono = time.monotonic()
+            do_reap = (now_mono - last_reap) >= self.reap_interval_sec
+            do_reconcile = (now_mono - last_reconcile) >= self.reconcile_interval_sec
+            try:
+                self.tick_once(reap_providers=do_reap, reconcile_usage=do_reconcile)
+            except Exception:
+                pass
+            if do_reap:
+                last_reap = now_mono
+            if do_reconcile:
+                last_reconcile = now_mono
+            self._stop_event.wait(self.poll_interval_sec)
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._loop,
+                daemon=True,
+                name="gpupie-queue-scheduler",
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            thread = self._thread
+            self._stop_event.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._lock:
+            if self._thread is thread:
+                self._thread = None

@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from gpupie.models import CodeRef, JobSpec, ResourceReq, utc_now
 from gpupie.router import compute_shadow_rate
+from gpupie.runner import QueueScheduler
 from gpupie.runtime import Runtime
 from gpupie.smoke import run_provider_smoke
 
@@ -182,6 +183,7 @@ def build_job_detail_payload(runtime: Runtime, job_id: str) -> dict[str, Any] | 
 
 
 def reap_all_providers(runtime: Runtime) -> dict[str, Any]:
+    reaped_slots = runtime.ledger.reap_stale_slots()
     reaped: dict[str, list[str]] = {}
     errors: dict[str, str] = {}
     for provider in runtime.providers:
@@ -190,7 +192,7 @@ def reap_all_providers(runtime: Runtime) -> dict[str, Any]:
         except Exception as exc:
             reaped[provider.name] = []
             errors[provider.name] = str(exc)
-    return {"reaped": reaped, "errors": errors}
+    return {"reaped_slots": reaped_slots, "reaped": reaped, "errors": errors}
 
 
 class GpupieHTTPServer(ThreadingHTTPServer):
@@ -201,9 +203,26 @@ class GpupieHTTPServer(ThreadingHTTPServer):
         self,
         server_address: tuple[str, int],
         runtime: Runtime,
+        *,
+        enable_scheduler: bool = True,
     ) -> None:
         self.runtime = runtime
+        self.scheduler: QueueScheduler | None = QueueScheduler(runtime.runner) if enable_scheduler else None
         super().__init__(server_address, GpupieRequestHandler)
+
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        if self.scheduler is not None:
+            self.scheduler.start()
+        try:
+            super().serve_forever(poll_interval=poll_interval)
+        finally:
+            if self.scheduler is not None:
+                self.scheduler.stop()
+
+    def server_close(self) -> None:
+        if self.scheduler is not None:
+            self.scheduler.stop()
+        super().server_close()
 
 
 class GpupieRequestHandler(BaseHTTPRequestHandler):
@@ -323,5 +342,7 @@ def create_server(
     runtime: Runtime,
     host: str = "127.0.0.1",
     port: int = 7865,
-) -> ThreadingHTTPServer:
-    return GpupieHTTPServer((host, port), runtime=runtime)
+    *,
+    enable_scheduler: bool = True,
+) -> GpupieHTTPServer:
+    return GpupieHTTPServer((host, port), runtime=runtime, enable_scheduler=enable_scheduler)
