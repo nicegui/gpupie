@@ -839,6 +839,56 @@ class Ledger:
                 ).fetchall()
             return [self._row_to_attempt(row) for row in rows]
 
+    def query_workload_telemetry_history(
+        self,
+        workload_sig: str,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        from gpupie.telemetry_advisor import compute_workload_signature
+
+        scan_limit = max(200, limit * 10)
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    a.provider,
+                    a.sku,
+                    a.elapsed_sec,
+                    a.gpu_util_avg,
+                    a.vram_peak_gb,
+                    a.cpu_util_avg,
+                    j.spec_json
+                FROM attempts a
+                JOIN jobs j ON j.job_id = a.job_id
+                WHERE a.state = ?
+                ORDER BY COALESCE(a.finished_at, a.started_at) DESC
+                LIMIT ?
+                """,
+                (AttemptState.SUCCEEDED.value, scan_limit),
+            ).fetchall()
+
+        matches: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                job_spec = JobSpec.model_validate_json(row["spec_json"])
+            except Exception:
+                continue
+            if compute_workload_signature(job_spec) != workload_sig:
+                continue
+            matches.append(
+                {
+                    "provider": row["provider"],
+                    "sku": row["sku"],
+                    "elapsed_sec": row["elapsed_sec"],
+                    "gpu_util_avg": row["gpu_util_avg"],
+                    "vram_peak_gb": row["vram_peak_gb"],
+                    "cpu_util_avg": row["cpu_util_avg"],
+                }
+            )
+            if len(matches) >= limit:
+                break
+        return matches
+
     def list_usage_events(self, job_id: str | None = None) -> list[UsageEvent]:
         with self._connection() as conn:
             if job_id is not None:

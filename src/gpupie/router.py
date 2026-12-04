@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from gpupie.ledger import Ledger
 from gpupie.models import (
@@ -15,6 +16,11 @@ from gpupie.models import (
     SkuSpec,
     utc_now,
 )
+from gpupie.telemetry_advisor import (
+    TelemetryAdvice,
+    advise_from_history,
+    compute_workload_signature,
+)
 
 _URGENCY_ALPHA = {
     "batch": 0.0001,
@@ -22,6 +28,8 @@ _URGENCY_ALPHA = {
 }
 
 _GPU_COMPATIBILITY: dict[str, frozenset[str]] = {
+    "a10": frozenset({"a10", "a10g"}),
+    "a10g": frozenset({"a10g", "a10"}),
     "a100-40": frozenset({"a100-40", "a100-80"}),
 }
 
@@ -87,21 +95,22 @@ class Router:
         now: datetime | None = None,
     ) -> RoutingPlan:
         ts = now or utc_now()
+        effective_spec, telemetry_advice = self._apply_telemetry_feedback(spec)
         candidates: list[tuple[Quote, Pool | None]] = []
         rejects: list[Reject] = []
 
         for provider in self.providers:
-            if spec.allow is not None and provider.name not in spec.allow:
+            if effective_spec.allow is not None and provider.name not in effective_spec.allow:
                 rejects.append(
                     Reject(
                         provider=provider.name,
                         reason=RejectReason.DISALLOWED,
-                        detail=f"provider not in allow list {spec.allow}",
+                        detail=f"provider not in allow list {effective_spec.allow}",
                     )
                 )
                 continue
 
-            if provider.name in spec.deny:
+            if provider.name in effective_spec.deny:
                 rejects.append(
                     Reject(
                         provider=provider.name,
@@ -123,7 +132,7 @@ class Router:
 
             caps = provider.capabilities()
 
-            if spec.trust_class == "private" and caps.trust_class != "private":
+            if effective_spec.trust_class == "private" and caps.trust_class != "private":
                 rejects.append(
                     Reject(
                         provider=provider.name,
@@ -147,7 +156,7 @@ class Router:
                 continue
 
             if not caps.skus:
-                outcome = provider.quote(spec, state)
+                outcome = provider.quote(effective_spec, state)
                 if isinstance(outcome, Reject):
                     rejects.append(outcome)
                 else:
@@ -156,21 +165,74 @@ class Router:
                 continue
 
             for sku_spec in caps.skus:
-                outcome = self._evaluate_sku(provider.name, sku_spec, spec, state, ts)
+                outcome = self._evaluate_sku(provider.name, sku_spec, effective_spec, state, ts)
                 if isinstance(outcome, Reject):
                     rejects.append(outcome)
                 else:
                     candidates.append((outcome, state.pools.get(sku_spec.pool)))
 
-        filtered_quotes = self._apply_reservation_guard(spec, candidates, rejects)
+        filtered_quotes = self._apply_reservation_guard(effective_spec, candidates, rejects)
         filtered_quotes.sort(key=lambda q: (q.score, q.shadow_cost_usd, q.est_start_sec + q.est_run_sec, q.provider, q.sku))
+
+        plan_extra: dict[str, Any] = {}
+        if telemetry_advice is not None:
+            plan_extra["telemetry_advice"] = telemetry_advice.to_dict()
+            if filtered_quotes:
+                self._annotate_selected_quote(filtered_quotes[0], telemetry_advice)
 
         return RoutingPlan(
             job_id=spec.job_id,
             quotes=filtered_quotes,
             rejects=rejects,
             selected=filtered_quotes[0] if filtered_quotes else None,
+            extra=plan_extra,
         )
+
+    def _apply_telemetry_feedback(
+        self,
+        spec: JobSpec,
+    ) -> tuple[JobSpec, TelemetryAdvice | None]:
+        if spec.extra.get("disable_telemetry_feedback") is True:
+            return spec, None
+
+        sig = compute_workload_signature(spec)
+        history = self.ledger.query_workload_telemetry_history(sig)
+        advice = advise_from_history(spec, history)
+        if advice.sample_count < 2:
+            return spec, None
+
+        res_updates: dict[str, Any] = {}
+        spec_updates: dict[str, Any] = {}
+
+        if advice.recommended_gpu == "none" and advice.recommended_min_vram_gb == 0:
+            res_updates["gpu"] = "none"
+            res_updates["min_vram_gb"] = 0
+        elif advice.recommended_min_vram_gb is not None:
+            res_updates["min_vram_gb"] = advice.recommended_min_vram_gb
+
+        if advice.calibrated_est_minutes is not None:
+            clamped_est = min(advice.calibrated_est_minutes, spec.max_minutes)
+            spec_updates["est_minutes"] = clamped_est
+            advice.applied_overrides["est_minutes"] = clamped_est
+
+        if res_updates:
+            spec_updates["resources"] = spec.resources.model_copy(update=res_updates)
+
+        effective_spec = spec.model_copy(update=spec_updates) if spec_updates else spec
+        return effective_spec, advice
+
+    def _annotate_selected_quote(
+        self,
+        quote: Quote,
+        advice: TelemetryAdvice,
+    ) -> None:
+        if advice.applied_overrides:
+            parts = ", ".join(f"{k}={v}" for k, v in advice.applied_overrides.items())
+            quote.reasons.append(
+                f"telemetry_calibrated({parts}, sig={advice.workload_sig}, n={advice.sample_count})"
+            )
+        for warning in advice.warnings:
+            quote.reasons.append(f"telemetry_warning: {warning}")
 
     def _evaluate_sku(
         self,
