@@ -781,3 +781,181 @@ def test_reap_orphans_preserves_recent_cpu_highmem_runtime() -> None:
     reaped = provider.reap_orphans()
     assert reaped == ["rt-cpu-standard-incompatible"]
     assert deleted == ["rt-cpu-standard-incompatible"]
+
+
+def test_launch_mid_setup_failure_deletes_new_runtime_and_preserves_reused_lease() -> None:
+    deleted: list[tuple[str, bool]] = []
+    fail_delete = False
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        if name == "create_runtime":
+            return False, "{}", {"name": "projects/p/locations/us/runtimes/rt-fresh-1"}
+        if name == "execute_code":
+            code = str(args.get("code") or "")
+            if "open(" in code and "'wb'" in code and "code.tar.gz" in code:
+                return False, "{}", {"session": "projects/p/locations/us/sessions/sess-1", "stdout": ""}
+            if "subprocess.Popen" in code:
+                return True, "kernel execution timed out", None
+            return False, "{}", {"stdout": ""}
+        if name == "delete_runtime":
+            deleted.append((str(args["name"]), bool(args.get("allowMissing"))))
+            if fail_delete:
+                return True, "delete transient failure", None
+            return False, "{}", {}
+        return False, "{}", {}
+
+    provider = ColabProvider(transport=fake_transport)
+    spec = JobSpec(job_id="job-launch-fail", entry=["python3", "train.py"], resources=ResourceReq(gpu="l4"))
+
+    with pytest.raises(ColabTransientError, match="kernel execution timed out"):
+        provider.launch(spec)
+    assert deleted == [("projects/p/locations/us/runtimes/rt-fresh-1", True)]
+    assert "projects/p/locations/us/runtimes/rt-fresh-1" not in provider._active_runtimes
+
+    deleted.clear()
+    fail_delete = True
+    with pytest.raises(ColabTransientError, match="kernel execution timed out"):
+        provider.launch(spec)
+    assert deleted == [("projects/p/locations/us/runtimes/rt-fresh-1", True)]
+    assert "projects/p/locations/us/runtimes/rt-fresh-1" not in provider._active_runtimes
+
+    deleted.clear()
+    fail_delete = False
+    reused_lease = Lease(
+        lease_id="lease-l4-1",
+        provider="colab",
+        sku="colab-l4",
+        env_hash=spec.env.env_hash,
+        expires_at=utc_now() + timedelta(minutes=30),
+        extra={
+            "runtime_name": "projects/p/locations/us/runtimes/rt-leased-1",
+            "session_name": "projects/p/locations/us/sessions/sess-leased",
+        },
+    )
+    with pytest.raises(ColabTransientError, match="kernel execution timed out"):
+        provider.launch(spec, lease=reused_lease)
+    assert deleted == []
+    assert "projects/p/locations/us/runtimes/rt-leased-1" not in provider._active_runtimes
+
+
+def test_cancel_deletes_runtime_even_when_sigterm_fails_and_poll_discards_active_runtime() -> None:
+    deleted: list[tuple[str, bool]] = []
+    poll_mode = "exc"
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        if name == "create_runtime":
+            return False, "{}", {"name": "projects/p/locations/us/runtimes/rt-cancel-1"}
+        if name == "execute_code":
+            code = str(args.get("code") or "")
+            if "open(" in code and "'wb'" in code and "code.tar.gz" in code:
+                return False, "{}", {"session": "projects/p/locations/us/sessions/sess-1", "stdout": ""}
+            if "subprocess.Popen" in code:
+                return False, "{}", {"stdout": "9999\n"}
+            if "os.killpg" in code:
+                return True, "runtime unreachable during sigterm", None
+            if "'done': done, 'rc': rc, 'alive': alive" in code:
+                if poll_mode == "exc":
+                    return True, "transient rpc timeout", None
+                if poll_mode == "empty":
+                    return False, "{}", {"stdout": ""}
+                return False, "{}", {"stdout": "not-json"}
+            return False, "{}", {"stdout": ""}
+        if name == "delete_runtime":
+            deleted.append((str(args["name"]), bool(args.get("allowMissing"))))
+            return False, "{}", {}
+        return False, "{}", {}
+
+    provider = ColabProvider(transport=fake_transport)
+    spec = JobSpec(job_id="job-cancel-1", entry=["python3", "train.py"], resources=ResourceReq(gpu="l4"))
+    handle = provider.launch(spec)
+    rt = handle.remote_id
+    assert rt in provider._active_runtimes
+
+    for mode in ("exc", "empty", "malformed"):
+        poll_mode = mode
+        provider._active_runtimes.add(rt)
+        st = provider.poll(handle)
+        assert st.state == AttemptState.FAILED
+        assert rt not in provider._active_runtimes
+
+    provider._active_runtimes.add(rt)
+    provider.cancel(handle)
+    assert rt not in provider._active_runtimes
+    assert deleted == [(rt, True)]
+
+
+def test_runner_cancels_failed_colab_attempt_before_retry_and_preserves_warm_lease_on_success(tmp_path: Path) -> None:
+    from gpupie.ledger import Ledger
+    from gpupie.router import Router
+    from gpupie.runner import JobRunner
+
+    active_runtimes: set[str] = set()
+    created_seq = 0
+    poll_attempt = 0
+    deleted: list[str] = []
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        nonlocal created_seq, poll_attempt
+        if name == "create_runtime":
+            if active_runtimes:
+                return True, "Precondition check failed.", None
+            created_seq += 1
+            rt_name = f"projects/p/locations/us/runtimes/rt-run-{created_seq}"
+            active_runtimes.add(rt_name)
+            return False, "{}", {"name": rt_name}
+        if name == "list_runtimes":
+            return (
+                False,
+                "{}",
+                {
+                    "runtimes": [
+                        {
+                            "name": rt,
+                            "state": "RUNNING",
+                            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+                        }
+                        for rt in sorted(active_runtimes)
+                    ]
+                },
+            )
+        if name == "delete_runtime":
+            rt_name = str(args["name"])
+            active_runtimes.discard(rt_name)
+            deleted.append(rt_name)
+            return False, "{}", {}
+        if name == "execute_code":
+            code = str(args.get("code") or "")
+            if "open(" in code and "'wb'" in code and "code.tar.gz" in code:
+                return False, "{}", {"session": f"projects/p/locations/us/sessions/sess-{created_seq}", "stdout": ""}
+            if "subprocess.Popen" in code:
+                return False, "{}", {"stdout": "4242\n"}
+            if "'done': done, 'rc': rc, 'alive': alive" in code:
+                poll_attempt += 1
+                if poll_attempt == 1:
+                    return True, "transient rpc timeout", None
+                return False, "{}", {"stdout": json.dumps({"done": True, "rc": 0, "alive": False})}
+            if "json.dumps({'log': text})" in code:
+                return False, "{}", {"stdout": json.dumps({"log": "ok"})}
+            if "os.walk(root)" in code:
+                return False, "{}", {"stdout": "{}"}
+            return False, "{}", {"stdout": ""}
+        return False, "{}", {}
+
+    ledger = Ledger(tmp_path / "runner_colab.sqlite")
+    ledger.upsert_pool(_colab_quota_state().pools["colab-cu"])
+    provider = ColabProvider(transport=fake_transport)
+    router = Router(providers=[provider], ledger=ledger)
+    runner = JobRunner(router=router, ledger=ledger, outputs_root=tmp_path / "outputs", poll_interval_sec=0.01)
+
+    spec = JobSpec(job_id="job-retry-clean", entry=["python3", "train.py"], resources=ResourceReq(gpu="l4"))
+    result = runner.run(spec)
+
+    assert result.status == "ok"
+    assert len(result.attempts) == 2
+    assert result.attempts[0].failure == FailureClass.INFRA_TRANSIENT
+    assert result.attempts[1].state == AttemptState.SUCCEEDED
+    assert deleted == ["projects/p/locations/us/runtimes/rt-run-1"]
+    assert active_runtimes == {"projects/p/locations/us/runtimes/rt-run-2"}
+    warm = runner.warm_leases()
+    assert len(warm) == 1
+    assert warm[0].extra["runtime_name"] == "projects/p/locations/us/runtimes/rt-run-2"

@@ -591,6 +591,11 @@ class JobRunner:
                     self._notify_completion(spec, result)
                     return result
 
+                if handle is not None:
+                    try:
+                        provider.cancel(handle)
+                    except Exception:
+                        pass
                 self._discard_lease(provider, borrowed_lease, handle)
                 failure = classify_failure(status.exit_code, log_tail, status.provider_signal) or FailureClass.USER_ERROR
                 last_failure = failure
@@ -633,6 +638,11 @@ class JobRunner:
                     continue
                 break
             except Exception as exc:
+                if handle is not None:
+                    try:
+                        provider.cancel(handle)
+                    except Exception:
+                        pass
                 self._discard_lease(provider, borrowed_lease, handle)
                 signal = getattr(exc, "provider_signal", None) or str(exc)
                 failure = classify_failure(None, str(exc), provider_signal=signal) or FailureClass.INFRA_TRANSIENT

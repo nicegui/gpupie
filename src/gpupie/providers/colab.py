@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import shlex
@@ -38,6 +39,8 @@ from gpupie.models import (
 )
 from gpupie.router import compute_shadow_rate, gpu_matches
 from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
+
+logger = logging.getLogger(__name__)
 
 MCP_URL = os.environ.get("COLAB_MCP_URL", "https://colaboratory.googleapis.com/mcp")
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -843,95 +846,101 @@ class ColabProvider:
         raw_exclude_dirs = spec.code.extra.get("exclude_dirs")
         extra_exclude_dirs = list(raw_exclude_dirs) if isinstance(raw_exclude_dirs, (list, tuple)) else None
 
-        session_name = self._prepare_remote_workspace(
-            runtime_name=runtime_name,
-            session_name=session_name,
-            remote_root=remote_root,
-            code_dir=code_dir,
-            in_dir=in_dir,
-            out_dir=out_dir,
-            ckpt_dir=ckpt_dir,
-            code_uri=spec.code.uri,
-            extra_packages=extra_packages,
-            include_paths=include_paths,
-            extra_exclude_dirs=extra_exclude_dirs,
-        )
+        try:
+            session_name = self._prepare_remote_workspace(
+                runtime_name=runtime_name,
+                session_name=session_name,
+                remote_root=remote_root,
+                code_dir=code_dir,
+                in_dir=in_dir,
+                out_dir=out_dir,
+                ckpt_dir=ckpt_dir,
+                code_uri=spec.code.uri,
+                extra_packages=extra_packages,
+                include_paths=include_paths,
+                extra_exclude_dirs=extra_exclude_dirs,
+            )
 
-        rclone_override = (
-            spec.extra.get("rclone_config_path")
-            or spec.extra.get("rclone_config")
-            or spec.extra.get("rclone_conf_path")
-        )
-        rclone_path = rclone_override if rclone_override is not None else self.rclone_config_path
-        rclone_bytes = _read_rclone_conf(rclone_path)
-        rclone_remote_path: str | None = None
-        if rclone_bytes:
-            rclone_remote_path = f"{remote_root}/.rclone.conf"
-            rclone_b64 = base64.b64encode(rclone_bytes).decode("ascii")
-            stage_rclone_code = (
-                "import base64, os\n"
-                f"p = {rclone_remote_path!r}\n"
-                "fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-                "with os.fdopen(fd, 'wb') as fh:\n"
-                f"    fh.write(base64.b64decode({rclone_b64!r}))\n"
-                "os.chmod(p, 0o600)\n"
+            rclone_override = (
+                spec.extra.get("rclone_config_path")
+                or spec.extra.get("rclone_config")
+                or spec.extra.get("rclone_conf_path")
             )
-            self.client.execute_code(stage_rclone_code, session=session_name)
+            rclone_path = rclone_override if rclone_override is not None else self.rclone_config_path
+            rclone_bytes = _read_rclone_conf(rclone_path)
+            rclone_remote_path: str | None = None
+            if rclone_bytes:
+                rclone_remote_path = f"{remote_root}/.rclone.conf"
+                rclone_b64 = base64.b64encode(rclone_bytes).decode("ascii")
+                stage_rclone_code = (
+                    "import base64, os\n"
+                    f"p = {rclone_remote_path!r}\n"
+                    "fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+                    "with os.fdopen(fd, 'wb') as fh:\n"
+                    f"    fh.write(base64.b64decode({rclone_b64!r}))\n"
+                    "os.chmod(p, 0o600)\n"
+                )
+                self.client.execute_code(stage_rclone_code, session=session_name)
 
-        deadline_ts = int(time.time() + spec.max_minutes * 60)
-        env_vars = {
-            "MAGPIE_IN": in_dir,
-            "MAGPIE_OUT": out_dir,
-            "MAGPIE_CKPT": ckpt_dir,
-            "MAGPIE_JOB_ID": spec.job_id,
-            "MAGPIE_ATTEMPT": str(attempt),
-            "MAGPIE_DEADLINE": str(deadline_ts),
-        }
-        if rclone_remote_path:
-            env_vars["RCLONE_CONFIG"] = rclone_remote_path
-        shell_cmd = " ".join(shlex.quote(part) for part in spec.entry)
-        if rclone_remote_path:
-            py_wrap = (
-                "import os, subprocess, sys\n"
-                "rc = 1\n"
-                "try:\n"
-                f"    rc = subprocess.call({list(spec.entry)!r})\n"
-                "finally:\n"
-                "    try:\n"
-                f"        os.remove({rclone_remote_path!r})\n"
-                "    except FileNotFoundError:\n"
-                "        pass\n"
-                "sys.exit(rc)\n"
+            deadline_ts = int(time.time() + spec.max_minutes * 60)
+            env_vars = {
+                "MAGPIE_IN": in_dir,
+                "MAGPIE_OUT": out_dir,
+                "MAGPIE_CKPT": ckpt_dir,
+                "MAGPIE_JOB_ID": spec.job_id,
+                "MAGPIE_ATTEMPT": str(attempt),
+                "MAGPIE_DEADLINE": str(deadline_ts),
+            }
+            if rclone_remote_path:
+                env_vars["RCLONE_CONFIG"] = rclone_remote_path
+            shell_cmd = " ".join(shlex.quote(part) for part in spec.entry)
+            if rclone_remote_path:
+                py_wrap = (
+                    "import os, subprocess, sys\n"
+                    "rc = 1\n"
+                    "try:\n"
+                    f"    rc = subprocess.call({list(spec.entry)!r})\n"
+                    "finally:\n"
+                    "    try:\n"
+                    f"        os.remove({rclone_remote_path!r})\n"
+                    "    except FileNotFoundError:\n"
+                    "        pass\n"
+                    "sys.exit(rc)\n"
+                )
+                wrapped_cmd = build_colab_telemetry_wrapper(
+                    f"python3 -c {shlex.quote(py_wrap)}",
+                    telemetry_path=telemetry_path,
+                    log_path=log_path,
+                    rc_path=rc_path,
+                    cleanup_path=rclone_remote_path,
+                )
+            else:
+                wrapped_cmd = build_colab_telemetry_wrapper(
+                    shell_cmd,
+                    telemetry_path=telemetry_path,
+                    log_path=log_path,
+                    rc_path=rc_path,
+                )
+            launch_code = (
+                "import os, subprocess\n"
+                f"env = os.environ.copy()\n"
+                f"env.update({env_vars!r})\n"
+                "prev_pp = env.get('PYTHONPATH', '')\n"
+                f"env['PYTHONPATH'] = f'{code_dir}:{{prev_pp}}' if prev_pp else {code_dir!r}\n"
+                f"for p in ({rc_path!r}, {pid_path!r}, {telemetry_path!r}):\n"
+                "    if os.path.exists(p):\n"
+                "        os.remove(p)\n"
+                f"proc = subprocess.Popen(['bash', '-lc', {wrapped_cmd!r}], cwd={code_dir!r}, env=env, start_new_session=True)\n"
+                f"with open({pid_path!r}, 'w', encoding='utf-8') as fh:\n"
+                "    fh.write(str(proc.pid))\n"
+                "print(proc.pid)\n"
             )
-            wrapped_cmd = build_colab_telemetry_wrapper(
-                f"python3 -c {shlex.quote(py_wrap)}",
-                telemetry_path=telemetry_path,
-                log_path=log_path,
-                rc_path=rc_path,
-                cleanup_path=rclone_remote_path,
-            )
-        else:
-            wrapped_cmd = build_colab_telemetry_wrapper(
-                shell_cmd,
-                telemetry_path=telemetry_path,
-                log_path=log_path,
-                rc_path=rc_path,
-            )
-        launch_code = (
-            "import os, subprocess\n"
-            f"env = os.environ.copy()\n"
-            f"env.update({env_vars!r})\n"
-            "prev_pp = env.get('PYTHONPATH', '')\n"
-            f"env['PYTHONPATH'] = f'{code_dir}:{{prev_pp}}' if prev_pp else {code_dir!r}\n"
-            f"for p in ({rc_path!r}, {pid_path!r}, {telemetry_path!r}):\n"
-            "    if os.path.exists(p):\n"
-            "        os.remove(p)\n"
-            f"proc = subprocess.Popen(['bash', '-lc', {wrapped_cmd!r}], cwd={code_dir!r}, env=env, start_new_session=True)\n"
-            f"with open({pid_path!r}, 'w', encoding='utf-8') as fh:\n"
-            "    fh.write(str(proc.pid))\n"
-            "print(proc.pid)\n"
-        )
-        launch_res = self.client.execute_code(launch_code, session=session_name)
+            launch_res = self.client.execute_code(launch_code, session=session_name)
+        except Exception:
+            self._active_runtimes.discard(runtime_name)
+            if not reused_lease:
+                self._delete_runtime_best_effort(runtime_name)
+            raise
         stdout = str(launch_res.get("stdout") or "").strip()
         launched_pid: int | None = None
         if stdout:
@@ -1014,12 +1023,12 @@ class ColabProvider:
         try:
             res = self._execute_on_handle(h, poll_code, timeout_sec=30)
         except Exception as exc:
-            if _is_recycled_error_text(str(exc)):
-                self._active_runtimes.discard(runtime_name)
+            self._active_runtimes.discard(runtime_name)
             return self._classify_poll_exception(exc, elapsed)
 
         stdout = str(res.get("stdout") or "").strip()
         if not stdout:
+            self._active_runtimes.discard(runtime_name)
             return AttemptStatus(
                 state=AttemptState.FAILED,
                 exit_code=None,
@@ -1030,6 +1039,7 @@ class ColabProvider:
         try:
             payload = json.loads(stdout.splitlines()[-1])
         except json.JSONDecodeError:
+            self._active_runtimes.discard(runtime_name)
             return AttemptStatus(
                 state=AttemptState.FAILED,
                 exit_code=None,
@@ -1195,8 +1205,19 @@ class ColabProvider:
                 self.client.execute_code(kill_code, session=session_name, timeout_sec=30)
             else:
                 self.client.execute_code(kill_code, runtime=runtime_name, timeout_sec=30)
+        except Exception as exc:
+            logger.debug("best-effort cancel execute_code(%s) failed: %s", runtime_name, exc)
         finally:
             self._active_runtimes.discard(runtime_name)
+            self._delete_runtime_best_effort(runtime_name)
+
+    def _delete_runtime_best_effort(self, runtime_name: str) -> None:
+        if not runtime_name:
+            return
+        try:
+            self.client.delete_runtime(runtime_name, allow_missing=True)
+        except Exception as exc:
+            logger.warning("best-effort delete_runtime(%s) failed: %s", runtime_name, exc)
 
     def reap_orphans(self, active_leases: Iterable[Lease] | None = None) -> list[str]:
         now = utc_now()
