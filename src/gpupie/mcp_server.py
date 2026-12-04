@@ -5,6 +5,7 @@ from typing import Any
 
 from gpupie.models import JobSpec, ResourceReq
 from gpupie.runtime import Runtime, build_runtime
+from gpupie.sweep import SweepRunner, SweepSpec
 
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP
@@ -75,6 +76,11 @@ class GpupieMCPTools:
         plan = self.runtime.router.explain(job_spec)
         return plan.model_dump(mode="json")
 
+    def gpu_sweep(self, sweep_spec: dict[str, Any]) -> dict[str, Any]:
+        parsed = SweepSpec.model_validate(sweep_spec)
+        result = SweepRunner(self.runtime.runner).run(parsed)
+        return result.model_dump(mode="json")
+
 
 def create_mcp_server(runtime: Runtime | None = None) -> tuple[FastMCP, GpupieMCPTools]:
     rt = runtime or build_runtime()
@@ -112,6 +118,10 @@ def create_mcp_server(runtime: Runtime | None = None) -> tuple[FastMCP, GpupieMC
     @server.tool()
     def gpu_explain(spec: dict[str, Any]) -> dict[str, Any]:
         return tools.gpu_explain(spec)
+
+    @server.tool()
+    def gpu_sweep(sweep_spec: dict[str, Any]) -> dict[str, Any]:
+        return tools.gpu_sweep(sweep_spec)
 
     return server, tools
 

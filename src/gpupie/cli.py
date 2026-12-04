@@ -21,14 +21,55 @@ from gpupie.service import (
     uninstall_service,
 )
 from gpupie.smoke import run_provider_smoke
+from gpupie.sweep import SweepRunner, SweepSpec, format_sweep_table
 from gpupie.web import create_server, reap_all_providers
+
+
+def _apply_checkpoint_flags(spec: JobSpec, args: argparse.Namespace) -> JobSpec:
+    remote = getattr(args, "checkpoint_remote", None)
+    interval = getattr(args, "checkpoint_interval", None)
+    if remote is None and (interval is None or interval == 120):
+        return spec
+    extra = dict(spec.extra)
+    if remote is not None:
+        extra["checkpoint_remote"] = remote
+        extra["checkpoint_sync_interval_sec"] = int(interval if interval is not None else 120)
+    elif interval is not None:
+        extra["checkpoint_sync_interval_sec"] = int(interval)
+    return spec.model_copy(update={"extra": extra})
+
+
+def _parse_param_scalar(raw: str) -> Any:
+    text = raw.strip()
+    if text == "":
+        return ""
+    parsed = yaml.safe_load(text)
+    if isinstance(parsed, (int, float, bool, str)):
+        return parsed
+    return text
+
+
+def _parse_params(raw_params: list[str] | None) -> dict[str, list[Any]]:
+    matrix: dict[str, list[Any]] = {}
+    for item in raw_params or []:
+        if "=" not in item:
+            raise SystemExit(f"Invalid --param '{item}', expected key=v1,v2,...")
+        key, raw_values = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise SystemExit(f"Invalid --param '{item}', empty key.")
+        values = [_parse_param_scalar(part) for part in raw_values.split(",") if part.strip() != ""]
+        if not values:
+            raise SystemExit(f"Invalid --param '{item}', provide at least one value.")
+        matrix[key] = values
+    return matrix
 
 
 def _load_spec_from_args(args: argparse.Namespace) -> JobSpec:
     if getattr(args, "spec", None):
         raw_text = Path(args.spec).expanduser().read_text(encoding="utf-8")
         data = yaml.safe_load(raw_text)
-        return JobSpec.model_validate(data)
+        return _apply_checkpoint_flags(JobSpec.model_validate(data), args)
 
     if not getattr(args, "entry", None):
         raise SystemExit("Provide either --spec <file> or --entry <command>.")
@@ -44,7 +85,7 @@ def _load_spec_from_args(args: argparse.Namespace) -> JobSpec:
         resource_kwargs["mem_gb"] = args.mem_gb
     if getattr(args, "gpus", None) is not None:
         resource_kwargs["gpus"] = args.gpus
-    return JobSpec(
+    spec = JobSpec(
         kind=args.kind,
         entry=entry,
         code=CodeRef(uri=args.cwd),
@@ -58,6 +99,44 @@ def _load_spec_from_args(args: argparse.Namespace) -> JobSpec:
         deny=args.deny or [],
         max_cash_usd=args.max_cash_usd,
         outputs_dest=args.outputs_dest,
+    )
+    return _apply_checkpoint_flags(spec, args)
+
+
+def _load_sweep_spec_from_args(args: argparse.Namespace) -> SweepSpec:
+    cli_matrix = _parse_params(getattr(args, "params", None))
+    if getattr(args, "sweep_file", None):
+        raw_text = Path(args.sweep_file).expanduser().read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_text)
+        sweep_spec = SweepSpec.model_validate(data)
+        updates: dict[str, Any] = {
+            "base_spec": _apply_checkpoint_flags(sweep_spec.base_spec, args),
+        }
+        if cli_matrix:
+            merged_matrix = dict(sweep_spec.matrix)
+            merged_matrix.update(cli_matrix)
+            updates["matrix"] = merged_matrix
+        if args.name:
+            updates["name"] = args.name
+        if args.max_concurrency is not None:
+            updates["max_concurrency"] = args.max_concurrency
+        if args.fail_fast:
+            updates["fail_fast"] = True
+        if args.metric_regex is not None:
+            updates["metric_regex"] = args.metric_regex
+        if args.metric_key is not None:
+            updates["metric_key"] = args.metric_key
+        return sweep_spec.model_copy(update=updates)
+
+    base_spec = _load_spec_from_args(args)
+    return SweepSpec(
+        name=args.name or "",
+        base_spec=base_spec,
+        matrix=cli_matrix,
+        max_concurrency=args.max_concurrency if args.max_concurrency is not None else 8,
+        fail_fast=bool(args.fail_fast),
+        metric_regex=args.metric_regex,
+        metric_key=args.metric_key,
     )
 
 
@@ -80,6 +159,8 @@ def _add_spec_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--deny", nargs="*", default=None)
     parser.add_argument("--max-cash-usd", type=float, default=0.0)
     parser.add_argument("--outputs-dest", type=str, default=None)
+    parser.add_argument("--checkpoint-remote", type=str, default=None)
+    parser.add_argument("--checkpoint-interval", type=int, default=120)
 
 
 def _print_json(payload: Any) -> None:
@@ -113,6 +194,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_explain = sub.add_parser("explain")
     _add_spec_flags(p_explain)
+
+    p_sweep = sub.add_parser("sweep")
+    _add_spec_flags(p_sweep)
+    p_sweep.add_argument("--sweep-file", type=str, default=None)
+    p_sweep.add_argument("--param", action="append", dest="params", default=None)
+    p_sweep.add_argument("--name", type=str, default="")
+    p_sweep.add_argument("--max-concurrency", type=int, default=None)
+    p_sweep.add_argument("--fail-fast", action="store_true")
+    p_sweep.add_argument("--metric-regex", type=str, default=None)
+    p_sweep.add_argument("--metric-key", type=str, default=None)
+    p_sweep.add_argument("--table", action="store_true")
 
     sub.add_parser("mcp")
 
@@ -198,6 +290,15 @@ def main(argv: list[str] | None = None) -> int:
         plan = rt.router.explain(spec)
         _print_json(plan.model_dump(mode="json"))
         return 0
+
+    if args.command == "sweep":
+        sweep_spec = _load_sweep_spec_from_args(args)
+        sweep_result = SweepRunner(rt.runner).run(sweep_spec)
+        if args.table:
+            print(format_sweep_table(sweep_result))
+        else:
+            _print_json(sweep_result.model_dump(mode="json"))
+        return 0 if sweep_result.failed == 0 else 1
 
     if args.command == "smoke":
         provider_names: list[str] | None = None
