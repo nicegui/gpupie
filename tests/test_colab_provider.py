@@ -783,7 +783,7 @@ def test_reap_orphans_preserves_recent_cpu_highmem_runtime() -> None:
     assert deleted == ["rt-cpu-standard-incompatible"]
 
 
-def test_launch_mid_setup_failure_deletes_new_runtime_and_preserves_reused_lease() -> None:
+def test_launch_mid_setup_failure_deletes_new_and_reused_runtime() -> None:
     deleted: list[tuple[str, bool]] = []
     fail_delete = False
 
@@ -834,8 +834,9 @@ def test_launch_mid_setup_failure_deletes_new_runtime_and_preserves_reused_lease
     )
     with pytest.raises(ColabTransientError, match="kernel execution timed out"):
         provider.launch(spec, lease=reused_lease)
-    assert deleted == []
+    assert deleted == [("projects/p/locations/us/runtimes/rt-leased-1", True)]
     assert "projects/p/locations/us/runtimes/rt-leased-1" not in provider._active_runtimes
+    assert "projects/p/locations/us/runtimes/rt-leased-1" not in provider._active_leases
 
 
 def test_cancel_deletes_runtime_even_when_sigterm_fails_and_poll_discards_active_runtime() -> None:
@@ -959,3 +960,87 @@ def test_runner_cancels_failed_colab_attempt_before_retry_and_preserves_warm_lea
     warm = runner.warm_leases()
     assert len(warm) == 1
     assert warm[0].extra["runtime_name"] == "projects/p/locations/us/runtimes/rt-run-2"
+
+
+def test_late_cancel_after_warm_lease_return_and_terminal_state_does_not_delete_runtime(tmp_path: Path) -> None:
+    from gpupie.ledger import Ledger
+    from gpupie.models import Handle, JobState
+    from gpupie.router import Router
+    from gpupie.runner import JobRunner
+
+    deleted: list[str] = []
+    cancel_calls: list[str] = []
+    handle_present_during_return: list[bool] = []
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        if name == "create_runtime":
+            return False, "{}", {"name": "projects/p/locations/us/runtimes/rt-shared-1"}
+        if name == "delete_runtime":
+            deleted.append(str(args["name"]))
+            return False, "{}", {}
+        if name == "execute_code":
+            code = str(args.get("code") or "")
+            if "open(" in code and "'wb'" in code and "code.tar.gz" in code:
+                return False, "{}", {"session": "projects/p/locations/us/sessions/sess-1", "stdout": ""}
+            if "subprocess.Popen" in code:
+                return False, "{}", {"stdout": "7777\n"}
+            if "'done': done, 'rc': rc, 'alive': alive" in code:
+                return False, "{}", {"stdout": json.dumps({"done": True, "rc": 0, "alive": False})}
+            if "json.dumps({'log': text})" in code:
+                return False, "{}", {"stdout": json.dumps({"log": "ok"})}
+            if "os.walk(root)" in code:
+                return False, "{}", {"stdout": "{}"}
+            return False, "{}", {"stdout": ""}
+        return False, "{}", {}
+
+    ledger = Ledger(tmp_path / "cancel_race.sqlite")
+    ledger.upsert_pool(_colab_quota_state().pools["colab-cu"])
+    provider = ColabProvider(transport=fake_transport)
+    orig_cancel = provider.cancel
+    orig_register_lease = provider.register_lease
+
+    def spy_cancel(h: Handle) -> None:
+        cancel_calls.append(h.remote_id)
+        orig_cancel(h)
+
+    provider.cancel = spy_cancel  # type: ignore[method-assign]
+    router = Router(providers=[provider], ledger=ledger)
+    runner = JobRunner(router=router, ledger=ledger, outputs_root=tmp_path / "outputs", poll_interval_sec=0.01)
+
+    def register_and_race_cancel(lease: Lease) -> None:
+        orig_register_lease(lease)
+        with runner._lock:
+            handle_present_during_return.append("job-a" in runner._active_handles)
+        runner.cancel("job-a")
+
+    provider.register_lease = register_and_race_cancel  # type: ignore[method-assign]
+
+    spec_a = JobSpec(job_id="job-a", entry=["python3", "train.py"], resources=ResourceReq(gpu="l4"))
+    result_a = runner.run(spec_a)
+
+    assert result_a.status == "ok"
+    assert handle_present_during_return == [False]
+    assert cancel_calls == []
+    assert deleted == []
+
+    stale_handle = Handle(
+        provider="colab",
+        sku="colab-l4",
+        pool="colab-cu",
+        job_id="job-a",
+        attempt=1,
+        remote_id="projects/p/locations/us/runtimes/rt-shared-1",
+    )
+    with runner._lock:
+        runner._active_handles["job-a"] = ("colab", stale_handle)
+    assert runner.cancel("job-a") is False
+    assert cancel_calls == []
+    assert deleted == []
+
+    for term_job_id, term_state in [("job-failed", JobState.FAILED), ("job-canceled", JobState.CANCELLED)]:
+        ledger.create_job(JobSpec(job_id=term_job_id, entry=["python3", "train.py"]), state=term_state)
+        with runner._lock:
+            runner._active_handles[term_job_id] = ("colab", stale_handle)
+        assert runner.cancel(term_job_id) is False
+    assert cancel_calls == []
+    assert deleted == []

@@ -418,10 +418,16 @@ def _parse_optional_nonneg_float(raw: Any) -> float | None:
 def _resolve_modal_cli_bin(modal_bin: str | None = None) -> str | None:
     if modal_bin:
         return modal_bin
-    sibling = Path(sys.executable).resolve().parent / "modal"
+    found = shutil.which("modal")
+    if found:
+        return found
+    sibling = Path(sys.executable).parent / "modal"
     if sibling.is_file():
         return str(sibling)
-    return shutil.which("modal")
+    resolved_sibling = Path(sys.executable).resolve().parent / "modal"
+    if resolved_sibling.is_file():
+        return str(resolved_sibling)
+    return None
 
 
 def stop_modal_app(

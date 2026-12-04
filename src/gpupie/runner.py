@@ -305,6 +305,12 @@ class JobRunner:
             time.sleep(min(0.1, self.poll_interval_sec))
 
     def cancel(self, job_id: str) -> bool:
+        job = self.ledger.get_job(job_id)
+        if job is None:
+            return False
+        if job["state"] not in (JobState.QUEUED, JobState.RUNNING):
+            return False
+
         with self._lock:
             cancel_event = self._cancel_events.get(job_id)
             if cancel_event is not None:
@@ -600,6 +606,8 @@ class JobRunner:
 
                     finished_at = now or utc_now()
                     reusable_lease = self._extract_reusable_lease(provider, handle, spec, finished_at)
+                    with self._lock:
+                        self._active_handles.pop(spec.job_id, None)
                     if reusable_lease is not None:
                         self._return_lease(provider, reusable_lease, finished_at)
 

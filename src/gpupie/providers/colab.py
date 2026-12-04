@@ -938,8 +938,9 @@ class ColabProvider:
             launch_res = self.client.execute_code(launch_code, session=session_name)
         except Exception:
             self._active_runtimes.discard(runtime_name)
-            if not reused_lease:
-                self._delete_runtime_best_effort(runtime_name)
+            if reused_lease:
+                self.release_lease(runtime_name)
+            self._delete_runtime_best_effort(runtime_name)
             raise
         stdout = str(launch_res.get("stdout") or "").strip()
         launched_pid: int | None = None

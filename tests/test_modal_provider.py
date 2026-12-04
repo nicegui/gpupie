@@ -1264,3 +1264,46 @@ def test_reap_dead_pid_stops_orphan_modal_app_and_records_sdk_app_id(
     assert observed_slot_handles == ["ap-live9876"]
     assert len(result_box) == 1
     assert result_box[0].status == "ok"
+
+
+def test_stop_modal_app_falls_back_to_venv_sibling_when_not_on_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess as _subprocess
+
+    sys_bin = tmp_path / "usr_bin"
+    sys_bin.mkdir()
+    real_python = sys_bin / "python3"
+    real_python.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    venv_python = venv_bin / "python3"
+    venv_python.symlink_to(real_python)
+    venv_modal = venv_bin / "modal"
+    venv_modal.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    invoked_cmds: list[list[str]] = []
+
+    def _ok_run(cmd: list[str], **kwargs: Any) -> Any:
+        invoked_cmds.append(cmd)
+        return _subprocess.CompletedProcess(cmd, 0, stdout="Stopped\n", stderr="")
+
+    monkeypatch.setattr("gpupie.providers.modal.subprocess.run", _ok_run)
+    monkeypatch.setattr("gpupie.providers.modal.sys.executable", str(venv_python))
+    monkeypatch.setattr("gpupie.providers.modal.shutil.which", lambda _: None)
+
+    assert stop_modal_app("ap-venv123") is True
+    assert invoked_cmds == [[str(venv_modal), "app", "stop", "-y", "ap-venv123"]]
+
+    invoked_cmds.clear()
+    monkeypatch.setattr("gpupie.providers.modal.shutil.which", lambda _: "/opt/bin/modal")
+    assert stop_modal_app("ap-path456") is True
+    assert invoked_cmds == [["/opt/bin/modal", "app", "stop", "-y", "ap-path456"]]
+
+    invoked_cmds.clear()
+    venv_modal.unlink()
+    monkeypatch.setattr("gpupie.providers.modal.shutil.which", lambda _: None)
+    assert stop_modal_app("ap-missing789") is False
+    assert invoked_cmds == []
