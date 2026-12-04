@@ -414,3 +414,47 @@ def test_rclone_conf_passthrough_via_spec_extra_and_env(tmp_path: Path, monkeypa
     modal_provider.launch(spec)
     assert len(backend.requests) == 1
     assert backend.requests[0].rclone_conf == b"[gdrive]\ntype = drive\n"
+
+
+def test_t4_prefers_kaggle_free_pool_and_l4_overflows_to_hf_cash_when_free_exhausted(
+    tmp_path: Path,
+) -> None:
+    rt = build_runtime(
+        db_path=tmp_path / "kaggle-hf.db",
+        pools_yaml=_pools_example_path(),
+        runs_root=tmp_path / "runs",
+        outputs_root=tmp_path / "outputs",
+    )
+
+    t4_spec = JobSpec(
+        entry=["python", "train.py"],
+        resources=ResourceReq(gpu="t4", min_vram_gb=16),
+        est_minutes=30,
+        max_minutes=60,
+        max_cash_usd=0.0,
+    )
+    t4_plan = rt.router.explain(t4_spec)
+    assert t4_plan.selected is not None
+    assert t4_plan.selected.provider == "kaggle"
+    assert t4_plan.selected.sku == "kaggle-t4x2"
+    assert any(
+        r.provider == "hf_jobs" and r.sku == "hf-t4" and r.reason == RejectReason.CASH_CAP
+        for r in t4_plan.rejects
+    )
+
+    future_exhaust = datetime(2099, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    rt.ledger.mark_pool_exhausted("modal-free", future_exhaust)
+    rt.ledger.mark_pool_exhausted("colab-cu", future_exhaust)
+    rt.ledger.mark_pool_exhausted("kaggle-weekly", future_exhaust)
+
+    l4_overflow_spec = JobSpec(
+        entry=["python", "train.py"],
+        resources=ResourceReq(gpu="l4", min_vram_gb=24),
+        est_minutes=30,
+        max_minutes=60,
+        max_cash_usd=5.0,
+    )
+    l4_plan = rt.router.explain(l4_overflow_spec)
+    assert l4_plan.selected is not None
+    assert l4_plan.selected.provider == "hf_jobs"
+    assert l4_plan.selected.sku == "hf-l4"

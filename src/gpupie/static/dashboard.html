@@ -298,6 +298,33 @@ button, input, select {
   color: var(--info);
 }
 
+.smoke-strip {
+  display: none;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  flex-direction: column;
+  gap: 8px;
+}
+
+.smoke-strip.visible {
+  display: flex;
+}
+
+.smoke-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.smoke-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .section-header {
   display: flex;
   align-items: center;
@@ -803,6 +830,7 @@ th {
     <button id="btn-theme" class="btn" type="button">Theme: Auto</button>
     <button id="btn-refresh" class="btn" type="button">Refresh</button>
     <button id="btn-reap" class="btn" type="button">Reap Orphans</button>
+    <button id="btn-smoke" class="btn" type="button">Smoke Check</button>
   </div>
 </header>
 
@@ -810,6 +838,14 @@ th {
   <div id="toast" class="toast" role="status" aria-live="polite">
     <span id="toast-text"></span>
     <button id="toast-close" class="btn" type="button">Dismiss</button>
+  </div>
+
+  <div id="smoke-strip" class="smoke-strip" role="region" aria-label="Provider Smoke Check Results">
+    <div class="smoke-strip-head">
+      <span id="smoke-summary" class="section-meta mono"></span>
+      <button id="smoke-close" class="btn" type="button">Hide</button>
+    </div>
+    <div id="smoke-badges" class="smoke-badges"></div>
   </div>
 
   <section aria-label="Quota and Pool Deck">
@@ -1431,6 +1467,53 @@ async function handleReap() {
   }
 }
 
+function renderSmokeResults(results) {
+  const strip = document.getElementById("smoke-strip");
+  const summary = document.getElementById("smoke-summary");
+  const badges = document.getElementById("smoke-badges");
+  const okCount = results.filter((r) => r.ok).length;
+  summary.textContent = `Smoke Check (probe): ${okCount}/${results.length} passed`;
+  badges.innerHTML = results.map((r) => {
+    const tone = r.ok ? "pill-ok" : "pill-danger";
+    const statusText = r.ok ? "PASS" : (r.failure || "FAIL");
+    const latency = `${Math.round(Number(r.latency_ms || 0))}ms`;
+    const title = esc(r.detail || "");
+    return `<span class="pill mono ${tone}" title="${title}">${esc(r.provider)}: ${esc(statusText)} (${esc(latency)})</span>`;
+  }).join("");
+  strip.classList.add("visible");
+}
+
+function hideSmokeStrip() {
+  document.getElementById("smoke-strip").classList.remove("visible");
+}
+
+async function handleSmoke() {
+  const btn = document.getElementById("btn-smoke");
+  btn.disabled = true;
+  const prevText = btn.textContent;
+  btn.textContent = "Checking...";
+  try {
+    const res = await apiJson("/api/smoke", {
+      method: "POST",
+      body: JSON.stringify({ live: false }),
+    });
+    const results = res.results || [];
+    renderSmokeResults(results);
+    const failed = results.filter((r) => !r.ok).length;
+    if (failed > 0) {
+      showToast(`Smoke check: ${results.length - failed}/${results.length} passed (${failed} failed).`, "danger");
+    } else {
+      showToast(`Smoke check: all ${results.length} providers healthy.`, "ok");
+    }
+    await refreshAll();
+  } catch (err) {
+    showToast(`Smoke check failed: ${err.message}`, "danger");
+  } finally {
+    btn.textContent = prevText;
+    btn.disabled = false;
+  }
+}
+
 function scheduleNextPoll() {
   if (state.timerId) {
     clearTimeout(state.timerId);
@@ -1480,6 +1563,8 @@ document.getElementById("spec-form").addEventListener("submit", handleExplain);
 document.getElementById("btn-dispatch").addEventListener("click", handleDispatch);
 document.getElementById("btn-refresh").addEventListener("click", refreshAll);
 document.getElementById("btn-reap").addEventListener("click", handleReap);
+document.getElementById("btn-smoke").addEventListener("click", handleSmoke);
+document.getElementById("smoke-close").addEventListener("click", hideSmokeStrip);
 document.getElementById("btn-theme").addEventListener("click", cycleTheme);
 document.getElementById("toast-close").addEventListener("click", hideToast);
 document.getElementById("btn-live").addEventListener("click", () => {

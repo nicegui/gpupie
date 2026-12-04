@@ -24,6 +24,7 @@ modal = [
 
 [project.scripts]
 gpm = "gpupie.cli:main"
+gpupie = "gpupie.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -27,9 +27,16 @@ from gpupie.models import (
     SlotState,
     UsageEvent,
 )
-from gpupie.providers import ColabProvider, LocalProvider, ModalProvider
+from gpupie.providers import (
+    ColabProvider,
+    HFJobsProvider,
+    KaggleProvider,
+    LocalProvider,
+    ModalProvider,
+)
 from gpupie.router import Router
 from gpupie.runner import JobRunner
+from gpupie.smoke import SmokeResult, run_provider_smoke
 
 __all__ = [
     "AttemptRecord",
@@ -41,10 +48,12 @@ __all__ = [
     "DataRef",
     "EnvRef",
     "FailureClass",
+    "HFJobsProvider",
     "Handle",
     "JobRunner",
     "JobSpec",
     "JobState",
+    "KaggleProvider",
     "Lease",
     "Ledger",
     "LocalProvider",
@@ -62,6 +71,8 @@ __all__ = [
     "RunResult",
     "SkuSpec",
     "SlotState",
+    "SmokeResult",
     "UsageEvent",
     "classify_failure",
+    "run_provider_smoke",
 ]

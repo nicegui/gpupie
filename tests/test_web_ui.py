@@ -65,15 +65,23 @@ def test_dashboard_html_and_overview(live_dashboard) -> None:
     html = body.decode("utf-8")
     assert "gpupie" in html
     assert "/api/overview" in html
+    assert "/api/smoke" in html
+    assert "Smoke Check" in html
 
     status, content_type, body = _http_request(base_url, "/api/overview")
     assert status == 200
     assert "application/json" in content_type
     overview = json.loads(body.decode("utf-8"))
-    assert set(overview["quota"]["pools"].keys()) >= {"local-default", "modal-free", "colab-cu", "kaggle-weekly"}
+    assert set(overview["quota"]["pools"].keys()) >= {
+        "local-default",
+        "modal-free",
+        "colab-cu",
+        "kaggle-weekly",
+        "hf-cash",
+    }
     assert "local" in overview["quota"]["slots"]
     provider_names = {p["provider"] for p in overview["providers"]}
-    assert provider_names == {"local", "modal", "colab"}
+    assert provider_names == {"local", "modal", "colab", "kaggle", "hf_jobs"}
     assert isinstance(overview["jobs"], list)
 
 
@@ -177,3 +185,53 @@ def test_reap_catches_provider_errors_and_cli_ui_flags(live_dashboard, monkeypat
     assert args.host == "0.0.0.0"
     assert args.port == 8899
     assert args.open is True
+
+
+def test_smoke_endpoint_and_cli_flags(live_dashboard, monkeypatch) -> None:
+    base_url, rt = live_dashboard
+    for name in ("modal", "colab", "kaggle", "hf_jobs"):
+        provider = rt.router.get_provider(name)
+        assert provider is not None
+        monkeypatch.setattr(provider, "reconcile_usage", lambda: [])
+
+    status, _, body = _http_request(base_url, "/api/smoke", method="POST", payload={"live": False})
+    assert status == 200
+    data = json.loads(body.decode("utf-8"))
+    results = data["results"]
+    assert [item["provider"] for item in results] == ["local", "modal", "colab", "kaggle", "hf_jobs"]
+    assert all(item["ok"] is True for item in results)
+    assert all(item["mode"] == "probe" for item in results)
+
+    kaggle = rt.router.get_provider("kaggle")
+    assert kaggle is not None
+
+    def _auth_fail() -> list[Any]:
+        raise RuntimeError("401 unauthorized kaggle token")
+
+    monkeypatch.setattr(kaggle, "reconcile_usage", _auth_fail)
+    status_sub, _, body_sub = _http_request(
+        base_url,
+        "/api/smoke",
+        method="POST",
+        payload={"providers": ["local", "kaggle"], "live": False},
+    )
+    assert status_sub == 200
+    sub_results = json.loads(body_sub.decode("utf-8"))["results"]
+    assert len(sub_results) == 2
+    assert sub_results[0]["provider"] == "local"
+    assert sub_results[0]["ok"] is True
+    assert sub_results[1]["provider"] == "kaggle"
+    assert sub_results[1]["ok"] is False
+    assert sub_results[1]["failure"] == "AUTH"
+
+    parser = build_parser()
+    smoke_args = parser.parse_args(["smoke", "--provider", "local", "--provider", "kaggle", "--live"])
+    assert smoke_args.command == "smoke"
+    assert smoke_args.providers == ["local", "kaggle"]
+    assert smoke_args.live is True
+
+    svc_args = parser.parse_args(["service", "status", "--host", "127.0.0.1", "--port", "7865"])
+    assert svc_args.command == "service"
+    assert svc_args.action == "status"
+    assert svc_args.host == "127.0.0.1"
+    assert svc_args.port == 7865

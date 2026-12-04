@@ -13,6 +13,14 @@ import yaml
 from gpupie.mcp_server import GpupieMCPTools, run_mcp_server
 from gpupie.models import CodeRef, JobSpec, JobState, ResourceReq
 from gpupie.runtime import build_runtime
+from gpupie.service import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    install_service,
+    service_status,
+    uninstall_service,
+)
+from gpupie.smoke import run_provider_smoke
 from gpupie.web import create_server
 
 
@@ -98,9 +106,18 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("mcp")
 
     p_ui = sub.add_parser("ui")
-    p_ui.add_argument("--host", type=str, default="127.0.0.1")
-    p_ui.add_argument("--port", type=int, default=7865)
+    p_ui.add_argument("--host", type=str, default=DEFAULT_HOST)
+    p_ui.add_argument("--port", type=int, default=DEFAULT_PORT)
     p_ui.add_argument("--open", action="store_true")
+
+    p_smoke = sub.add_parser("smoke")
+    p_smoke.add_argument("--provider", action="append", dest="providers", default=None)
+    p_smoke.add_argument("--live", action="store_true")
+
+    p_service = sub.add_parser("service")
+    p_service.add_argument("action", choices=("install", "uninstall", "status"))
+    p_service.add_argument("--host", type=str, default=DEFAULT_HOST)
+    p_service.add_argument("--port", type=int, default=DEFAULT_PORT)
     return parser
 
 
@@ -110,6 +127,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "mcp":
         run_mcp_server(db_path=args.db, pools_yaml=args.pools)
+        return 0
+
+    if args.command == "service":
+        if args.action == "install":
+            payload = install_service(host=args.host, port=args.port)
+            _print_json(payload)
+            return 0 if payload.get("installed") else 1
+        if args.action == "uninstall":
+            payload = uninstall_service()
+            _print_json(payload)
+            return 0 if payload.get("uninstalled") else 1
+        payload = service_status(host=args.host, port=args.port)
+        _print_json(payload)
         return 0
 
     rt = build_runtime(db_path=args.db, pools_yaml=args.pools)
@@ -152,6 +182,15 @@ def main(argv: list[str] | None = None) -> int:
         plan = rt.router.explain(spec)
         _print_json(plan.model_dump(mode="json"))
         return 0
+
+    if args.command == "smoke":
+        provider_names: list[str] | None = None
+        if args.providers:
+            parsed = [item.strip() for raw in args.providers for item in raw.split(",") if item.strip()]
+            provider_names = parsed if parsed else None
+        results = run_provider_smoke(rt, provider_names=provider_names, live=args.live)
+        _print_json({"results": [r.model_dump(mode="json") for r in results]})
+        return 0 if all(r.ok for r in results) else 1
 
     if args.command == "ui":
         server = create_server(rt, host=args.host, port=args.port)

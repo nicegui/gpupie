@@ -1,0 +1,336 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from gpupie.classifier import classify_failure
+from gpupie.models import (
+    AttemptState,
+    FailureClass,
+    JobSpec,
+    Pool,
+    Provider,
+    QuotaState,
+    Quote,
+    Reject,
+    RejectReason,
+    ResourceReq,
+    SlotState,
+)
+from gpupie.providers.hf_jobs import (
+    HF_JOBS_MAX_RUNTIME_MINUTES,
+    CommandResult,
+    CommandRunner,
+    HFJobsAuthError,
+    HFJobsProvider,
+    compute_hf_timeout_minutes,
+    resolve_hf_token,
+)
+
+
+class FakeCommandRunner:
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+        self.next_job_id = "hfjob-abc123"
+        self.inspect_sequence: dict[str, list[dict[str, Any]]] = {}
+        self.logs_by_id: dict[str, str] = {}
+        self.ps_jobs: list[dict[str, Any]] = []
+        self.cancelled_ids: list[str] = []
+
+    def run(
+        self,
+        args: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout_sec: float | None = None,
+    ) -> CommandResult:
+        self.calls.append((list(args), dict(env) if env is not None else None))
+        if args[:3] == ["hf", "jobs", "run"]:
+            return CommandResult(
+                returncode=0,
+                stdout=f"Job started with ID: {self.next_job_id}\nhttps://huggingface.co/jobs/demo/{self.next_job_id}\n",
+            )
+        if args[:3] == ["hf", "jobs", "inspect"]:
+            job_id = args[3]
+            seq = self.inspect_sequence.get(job_id, [])
+            if len(seq) > 1:
+                payload = seq.pop(0)
+            elif seq:
+                payload = seq[0]
+            else:
+                payload = {"id": job_id, "status": {"stage": "RUNNING"}}
+            return CommandResult(returncode=0, stdout=json.dumps([payload]))
+        if args[:3] == ["hf", "jobs", "logs"]:
+            job_id = args[3]
+            return CommandResult(returncode=0, stdout=self.logs_by_id.get(job_id, ""))
+        if args[:3] == ["hf", "jobs", "cancel"]:
+            job_id = args[3]
+            self.cancelled_ids.append(job_id)
+            return CommandResult(returncode=0, stdout=f"Cancelled {job_id}\n")
+        if args[:3] == ["hf", "jobs", "ps"]:
+            return CommandResult(returncode=0, stdout=json.dumps(self.ps_jobs))
+        return CommandResult(returncode=1, stderr=f"unexpected command: {args}")
+
+
+def _hf_cash_pool(*, granted: float = 100.0, used_metered: float = 0.0) -> Pool:
+    return Pool(
+        name="hf-cash",
+        provider="hf_jobs",
+        unit="usd",
+        granted=granted,
+        used_metered=used_metered,
+        safety_cap_ratio=0.9,
+        cash_equiv_rate=1.0,
+        is_cash=True,
+    )
+
+
+def _extract_env_flags(args: list[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    i = 0
+    while i < len(args):
+        if args[i] == "--env" and i + 1 < len(args):
+            key, value = args[i + 1].split("=", 1)
+            parsed[key] = value
+            i += 2
+        else:
+            i += 1
+    return parsed
+
+
+def test_capabilities_and_protocol_conformance(tmp_path: Path) -> None:
+    runner = FakeCommandRunner()
+    assert isinstance(runner, CommandRunner)
+
+    provider = HFJobsProvider(runner=runner, token_path=tmp_path / "missing_token")
+    assert isinstance(provider, Provider)
+    assert provider.name == "hf_jobs"
+    assert provider.pool_name == "hf-cash"
+
+    caps = provider.capabilities()
+    assert caps.provider == "hf_jobs"
+    assert caps.trust_class == "private"
+    assert caps.max_slots == 4
+    assert caps.supports_checkpoint is True
+
+    by_sku = {sku.sku: sku for sku in caps.skus}
+    assert set(by_sku) == {"hf-t4", "hf-l4", "hf-a10g", "hf-l40s"}
+
+    expected = {
+        "hf-t4": ("t4", 16, 0.40, 0.6, "t4-small"),
+        "hf-l4": ("l4", 24, 0.80, 1.0, "l4x1"),
+        "hf-a10g": ("a10", 24, 1.00, 1.1, "a10g-small"),
+        "hf-l40s": ("l40s", 48, 1.80, 1.7, "l40sx1"),
+    }
+    for sku_name, (gpu, vram_gb, rate, speed_factor, flavor) in expected.items():
+        sku = by_sku[sku_name]
+        assert sku.pool == "hf-cash"
+        assert sku.gpu == gpu
+        assert sku.vram_gb == vram_gb
+        assert sku.units_per_hour == pytest.approx(rate)
+        assert sku.speed_factor == pytest.approx(speed_factor)
+        assert sku.max_runtime_minutes == HF_JOBS_MAX_RUNTIME_MINUTES
+        assert sku.extra["flavor"] == flavor
+        assert sku.extra["unit"] == "usd"
+
+
+def test_quote_skus_vram_reject_and_cash_cap(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    provider = HFJobsProvider(runner=FakeCommandRunner(), token_path=tmp_path / "missing_token")
+    state = QuotaState(pools={"hf-cash": _hf_cash_pool()})
+
+    cash_blocked_spec = JobSpec(
+        entry=["python", "train.py"],
+        resources=ResourceReq(gpu="l4", min_vram_gb=24),
+        max_minutes=60,
+        max_cash_usd=0.0,
+    )
+    rejected_cash = provider.quote(cash_blocked_spec, state, now=now)
+    assert isinstance(rejected_cash, Reject)
+    assert rejected_cash.reason == RejectReason.CASH_CAP
+
+    for gpu, min_vram, expected_sku, expected_flavor in (
+        ("t4", 16, "hf-t4", "t4-small"),
+        ("l4", 24, "hf-l4", "l4x1"),
+        ("a10", 24, "hf-a10g", "a10g-small"),
+        ("l40s", 48, "hf-l40s", "l40sx1"),
+    ):
+        spec = JobSpec(
+            entry=["python", "train.py"],
+            resources=ResourceReq(gpu=gpu, min_vram_gb=min_vram),
+            max_minutes=60,
+            max_cash_usd=5.0,
+        )
+        quote = provider.quote(spec, state, now=now)
+        assert isinstance(quote, Quote)
+        assert quote.provider == "hf_jobs"
+        assert quote.pool == "hf-cash"
+        assert quote.sku == expected_sku
+        assert quote.extra["flavor"] == expected_flavor
+        assert 0.0 < quote.est_cash_usd <= 5.0
+        assert quote.shadow_cost_usd == pytest.approx(quote.est_cash_usd)
+
+    vram_spec = JobSpec(
+        entry=["python", "train.py"],
+        resources=ResourceReq(min_vram_gb=80),
+        max_minutes=60,
+        max_cash_usd=20.0,
+    )
+    rejected_vram = provider.quote(vram_spec, state, now=now)
+    assert isinstance(rejected_vram, Reject)
+    assert rejected_vram.reason == RejectReason.VRAM
+
+    full_slots_state = QuotaState(
+        pools={"hf-cash": _hf_cash_pool()},
+        slots={"hf_jobs": SlotState(provider="hf_jobs", active=4, limit=4)},
+    )
+    rejected_slots = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="l4"), max_cash_usd=5.0),
+        full_slots_state,
+        now=now,
+    )
+    assert isinstance(rejected_slots, Reject)
+    assert rejected_slots.reason == RejectReason.NO_SLOT
+
+
+def test_timeout_clamping() -> None:
+    assert compute_hf_timeout_minutes(0) == 1
+    assert compute_hf_timeout_minutes(-5) == 1
+    assert compute_hf_timeout_minutes(120) == 120
+    assert compute_hf_timeout_minutes(1440) == 1440
+    assert compute_hf_timeout_minutes(5000) == 1440
+
+
+def test_launch_poll_logs_cancel_lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token_123")
+    runner = FakeCommandRunner()
+    runner.next_job_id = "67c0ffee1234567890abcdef"
+    runner.inspect_sequence[runner.next_job_id] = [
+        {"id": runner.next_job_id, "status": {"stage": "RUNNING"}, "elapsed_sec": 45.0},
+        {"id": runner.next_job_id, "status": {"stage": "COMPLETED", "exit_code": 0}, "elapsed_sec": 180.0},
+    ]
+    runner.logs_by_id[runner.next_job_id] = "line1\nline2\nline3\nline4\n"
+
+    provider = HFJobsProvider(runner=runner, token_path=tmp_path / "missing_token")
+    spec = JobSpec(
+        job_id="job-hf-001",
+        entry=["python", "train.py", "--epochs", "5"],
+        resources=ResourceReq(gpu="l4", min_vram_gb=24),
+        max_minutes=120,
+        max_cash_usd=5.0,
+        extra={"_attempt": 2},
+    )
+
+    handle = provider.launch(spec)
+    assert handle.provider == "hf_jobs"
+    assert handle.sku == "hf-l4"
+    assert handle.pool == "hf-cash"
+    assert handle.remote_id == "67c0ffee1234567890abcdef"
+    assert handle.attempt == 2
+
+    launch_args, launch_env = runner.calls[0]
+    assert launch_env == {"HF_TOKEN": "hf_test_token_123"}
+    assert launch_args[:4] == ["hf", "jobs", "run", "--detach"]
+    flavor_idx = launch_args.index("--flavor")
+    assert launch_args[flavor_idx + 1] == "l4x1"
+    timeout_idx = launch_args.index("--timeout")
+    assert launch_args[timeout_idx + 1] == "120m"
+    assert launch_args[-4:] == ["python", "train.py", "--epochs", "5"]
+
+    env_flags = _extract_env_flags(launch_args)
+    assert env_flags["MAGPIE_IN"] == "/workspace/in"
+    assert env_flags["MAGPIE_OUT"] == "/workspace/out"
+    assert env_flags["MAGPIE_CKPT"] == "/workspace/ckpt"
+    assert env_flags["MAGPIE_JOB_ID"] == "job-hf-001"
+    assert env_flags["MAGPIE_ATTEMPT"] == "2"
+    assert env_flags["MAGPIE_DEADLINE"].isdigit()
+
+    status_running = provider.poll(handle)
+    assert status_running.state == AttemptState.RUNNING
+    assert status_running.elapsed_sec == pytest.approx(45.0)
+    assert provider.reconcile_usage() == []
+
+    status_done = provider.poll(handle)
+    assert status_done.state == AttemptState.SUCCEEDED
+    assert status_done.exit_code == 0
+    assert status_done.elapsed_sec == pytest.approx(180.0)
+
+    usage_events = provider.reconcile_usage()
+    assert len(usage_events) == 1
+    assert usage_events[0].pool == "hf-cash"
+    assert usage_events[0].provider == "hf_jobs"
+    assert usage_events[0].sku == "hf-l4"
+    assert usage_events[0].unit == "usd"
+    assert usage_events[0].units > 0.0
+    assert provider.reconcile_usage() == []
+
+    log_tail = provider.logs(handle, tail=2)
+    assert log_tail == "line3\nline4"
+
+    out_dir = tmp_path / "outputs"
+    assert provider.fetch_outputs(handle, str(out_dir)) == []
+    assert out_dir.is_dir()
+
+    provider.cancel(handle)
+    assert runner.cancelled_ids == ["67c0ffee1234567890abcdef"]
+
+
+def test_missing_token_raises_auth_error_and_token_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    missing_path = tmp_path / "no_token"
+    assert resolve_hf_token(token_path=missing_path) is None
+
+    provider = HFJobsProvider(runner=FakeCommandRunner(), token_path=missing_path)
+    spec = JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="t4"), max_cash_usd=2.0)
+
+    with pytest.raises(HFJobsAuthError) as exc_info:
+        provider.launch(spec)
+    assert exc_info.value.provider_signal == "auth_missing_credentials"
+    assert classify_failure(None, "", exc_info.value.provider_signal) == FailureClass.AUTH
+
+    token_file = tmp_path / "token"
+    token_file.write_text("hf_from_cache_file\n", encoding="utf-8")
+    assert resolve_hf_token(token_path=token_file) == "hf_from_cache_file"
+
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "hf_from_legacy_env")
+    assert resolve_hf_token(token_path=token_file) == "hf_from_legacy_env"
+
+    monkeypatch.setenv("HF_TOKEN", "hf_from_primary_env")
+    assert resolve_hf_token(token_path=token_file) == "hf_from_primary_env"
+
+
+def test_reap_orphans_cancels_stale_untracked_jobs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token_orphan")
+    runner = FakeCommandRunner()
+    runner.next_job_id = "job-tracked-live"
+
+    provider = HFJobsProvider(runner=runner, token_path=tmp_path / "missing_token")
+    spec = JobSpec(
+        entry=["python", "train.py"],
+        resources=ResourceReq(gpu="t4"),
+        max_minutes=30,
+        max_cash_usd=2.0,
+    )
+    provider.launch(spec)
+
+    runner.ps_jobs = [
+        {"id": "job-tracked-live", "status": {"stage": "RUNNING"}},
+        {"id": "job-orphan-1", "status": {"stage": "RUNNING"}},
+        {"id": "job-orphan-2", "status": {"stage": "PENDING"}},
+        {"id": "job-already-done", "status": {"stage": "COMPLETED"}},
+    ]
+
+    reaped = provider.reap_orphans()
+    assert reaped == ["job-orphan-1", "job-orphan-2"]
+    assert runner.cancelled_ids == ["job-orphan-1", "job-orphan-2"]

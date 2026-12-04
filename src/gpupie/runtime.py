@@ -6,7 +6,13 @@ from pathlib import Path
 
 from gpupie.ledger import Ledger
 from gpupie.models import Pool, Provider
-from gpupie.providers import ColabProvider, LocalProvider, ModalProvider
+from gpupie.providers import (
+    ColabProvider,
+    HFJobsProvider,
+    KaggleProvider,
+    LocalProvider,
+    ModalProvider,
+)
 from gpupie.router import Router
 from gpupie.runner import JobRunner
 
@@ -65,6 +71,8 @@ def build_runtime(
             LocalProvider(runs_root=runs_root),
             ModalProvider(rclone_config_path=effective_rclone),
             ColabProvider(),
+            KaggleProvider(),
+            HFJobsProvider(),
         ]
     )
     router = Router(providers=active_providers, ledger=ledger)

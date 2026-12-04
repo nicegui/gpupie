@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from gpupie.models import CodeRef, JobSpec, ResourceReq, utc_now
 from gpupie.router import compute_shadow_rate
 from gpupie.runtime import Runtime
+from gpupie.smoke import run_provider_smoke
 
 _DASHBOARD_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
 
@@ -295,6 +296,20 @@ class GpupieRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/reap":
                 self._send_json(HTTPStatus.OK, reap_all_providers(self.server.runtime))
+                return
+
+            if path == "/api/smoke":
+                body = self._read_json_body()
+                providers_raw = body.get("providers")
+                provider_names = _parse_str_list(providers_raw) if providers_raw is not None else None
+                if provider_names == []:
+                    provider_names = None
+                live = bool(body.get("live", False))
+                results = run_provider_smoke(self.server.runtime, provider_names=provider_names, live=live)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"results": [item.model_dump(mode="json") for item in results]},
+                )
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found", "path": path})
