@@ -13,6 +13,7 @@ from gpupie.providers import (
     KaggleProvider,
     LocalProvider,
     ModalProvider,
+    ModelScopeProvider,
 )
 from gpupie.router import Router
 from gpupie.runner import JobRunner
@@ -82,6 +83,7 @@ def build_runtime(
             KaggleProvider(**_slot_kwargs("kaggle")),
             HFJobsProvider(**_slot_kwargs("hf_jobs")),
             GcpVmProvider(rclone_config_path=effective_rclone, **_slot_kwargs("gcp_vm")),
+            ModelScopeProvider(rclone_config_path=effective_rclone, **_slot_kwargs("modelscope")),
         ]
     )
     router = Router(providers=active_providers, ledger=ledger)

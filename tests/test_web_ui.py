@@ -79,10 +79,11 @@ def test_dashboard_html_and_overview(live_dashboard) -> None:
         "kaggle-weekly",
         "hf-cash",
         "gcp-cash",
+        "modelscope-free",
     }
     assert "local" in overview["quota"]["slots"]
     provider_names = {p["provider"] for p in overview["providers"]}
-    assert provider_names == {"local", "modal", "colab", "kaggle", "hf_jobs", "gcp_vm"}
+    assert provider_names == {"local", "modal", "colab", "kaggle", "hf_jobs", "gcp_vm", "modelscope"}
     assert isinstance(overview["jobs"], list)
 
 
@@ -190,7 +191,7 @@ def test_reap_catches_provider_errors_and_cli_ui_flags(live_dashboard, monkeypat
 
 def test_smoke_endpoint_and_cli_flags(live_dashboard, monkeypatch) -> None:
     base_url, rt = live_dashboard
-    for name in ("modal", "colab", "kaggle", "hf_jobs", "gcp_vm"):
+    for name in ("modal", "colab", "kaggle", "hf_jobs", "gcp_vm", "modelscope"):
         provider = rt.router.get_provider(name)
         assert provider is not None
         monkeypatch.setattr(provider, "reconcile_usage", lambda: [])
@@ -199,7 +200,15 @@ def test_smoke_endpoint_and_cli_flags(live_dashboard, monkeypatch) -> None:
     assert status == 200
     data = json.loads(body.decode("utf-8"))
     results = data["results"]
-    assert [item["provider"] for item in results] == ["local", "modal", "colab", "kaggle", "hf_jobs", "gcp_vm"]
+    assert [item["provider"] for item in results] == [
+        "local",
+        "modal",
+        "colab",
+        "kaggle",
+        "hf_jobs",
+        "gcp_vm",
+        "modelscope",
+    ]
     assert all(item["ok"] is True for item in results)
     assert all(item["mode"] == "probe" for item in results)
 

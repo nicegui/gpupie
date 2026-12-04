@@ -66,6 +66,17 @@ pools:
     shadow_k: 2.0
     min_reserved_vram_gb: 0
 
+  - name: modelscope-free
+    provider: modelscope
+    unit: hour
+    granted: 36.0
+    safety_cap_ratio: 0.9
+    cash_equiv_rate: 0.4
+    is_cash: false
+    est_demand_per_day: 2.0
+    shadow_k: 2.0
+    min_reserved_vram_gb: 0
+
 slots:
   local: 2
   modal: 4
@@ -73,3 +84,4 @@ slots:
   kaggle: 2
   hf_jobs: 4
   gcp_vm: 1
+  modelscope: 1

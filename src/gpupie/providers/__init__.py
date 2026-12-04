@@ -4,6 +4,7 @@ from gpupie.providers.hf_jobs import HFJobsProvider
 from gpupie.providers.kaggle import KaggleProvider
 from gpupie.providers.local import LocalProvider
 from gpupie.providers.modal import ModalProvider
+from gpupie.providers.modelscope import ModelScopeProvider
 
 __all__ = [
     "ColabProvider",
@@ -12,4 +13,5 @@ __all__ = [
     "KaggleProvider",
     "LocalProvider",
     "ModalProvider",
+    "ModelScopeProvider",
 ]
