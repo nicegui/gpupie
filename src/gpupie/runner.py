@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from gpupie.checkpoint import build_checkpoint_wrapper_cmd, parse_checkpoint_config
 from gpupie.classifier import classify_failure
 from gpupie.ledger import Ledger
 from gpupie.models import (
@@ -299,6 +300,7 @@ class JobRunner:
         with self._lock:
             cancel_event = self._cancel_events.setdefault(spec.job_id, threading.Event())
 
+        ckpt_cfg = parse_checkpoint_config(spec)
         attempts: list[AttemptRecord] = []
         metered: dict[str, float] = {}
         excluded_skus: set[tuple[str, str]] = set()
@@ -312,12 +314,13 @@ class JobRunner:
             if cancel_event.is_set():
                 return self._finalize_cancelled(spec.job_id, attempts, metered, last_log_tail)
 
-            effective_spec = spec.model_copy(
-                update={
-                    "resources": spec.resources.model_copy(update={"min_vram_gb": min_vram_floor}),
-                    "extra": {**spec.extra, "_attempt": attempt_num},
-                }
-            )
+            effective_update: dict[str, Any] = {
+                "resources": spec.resources.model_copy(update={"min_vram_gb": min_vram_floor}),
+                "extra": {**spec.extra, "_attempt": attempt_num},
+            }
+            if ckpt_cfg is not None:
+                effective_update["checkpointable"] = True
+            effective_spec = spec.model_copy(update=effective_update)
             plan = self.router.explain(effective_spec, now=now)
             quotes = [q for q in plan.quotes if (q.provider, q.sku) not in excluded_skus]
             if not quotes:
@@ -354,9 +357,16 @@ class JobRunner:
                 excluded_skus.add((quote.provider, quote.sku))
                 continue
 
-            attempt_spec = effective_spec.model_copy(
-                update={"extra": {**effective_spec.extra, "_sku": quote.sku, "_pool": quote.pool}}
-            )
+            attempt_extra: dict[str, Any] = {**effective_spec.extra, "_sku": quote.sku, "_pool": quote.pool}
+            attempt_update: dict[str, Any] = {"extra": attempt_extra}
+            if ckpt_cfg is not None:
+                existing_env = attempt_extra.get("env")
+                merged_env = dict(existing_env) if isinstance(existing_env, dict) else {}
+                merged_env["MAGPIE_CKPT_REMOTE"] = ckpt_cfg.remote_uri
+                attempt_extra["env"] = merged_env
+                attempt_update["checkpointable"] = True
+                attempt_update["entry"] = build_checkpoint_wrapper_cmd(list(effective_spec.entry), ckpt_cfg)
+            attempt_spec = effective_spec.model_copy(update=attempt_update)
             started_at = now or utc_now()
             handle: Handle | None = None
             borrowed_lease = self._borrow_lease(
