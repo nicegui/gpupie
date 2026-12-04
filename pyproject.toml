@@ -18,6 +18,9 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+modal = [
+    "modal[api-proxy-support]>=1.0",
+]
 
 [project.scripts]
 gpm = "gpupie.cli:main"

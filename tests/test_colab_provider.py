@@ -435,8 +435,17 @@ def test_reconcile_usage_auth_and_schema_errors() -> None:
         auth_provider.reconcile_usage()
     assert auth_exc.value.failure_class == FailureClass.AUTH
 
+    tier_only_provider = ColabProvider(
+        transport=lambda name, args, timeout: (
+            False,
+            "{}",
+            {"name": "subscription", "tier": "SUBSCRIPTION_TIER_PRO_PLUS"},
+        ),
+    )
+    assert tier_only_provider.reconcile_usage() == []
+
     schema_provider = ColabProvider(
-        transport=lambda name, args, timeout: (False, "{}", {"tier": "PRO_PLUS"}),
+        transport=lambda name, args, timeout: (False, "{}", {}),
     )
     with pytest.raises(ColabTransientError) as schema_exc:
         schema_provider.reconcile_usage()

@@ -4,10 +4,12 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import time
 import tomllib
+import types
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -34,7 +36,7 @@ from gpupie.router import compute_shadow_rate, gpu_matches
 
 MODAL_POOL_NAME = "modal-free"
 MODAL_APP_NAME = "gpupie-modal-runner"
-MODAL_PYTHON_VERSION = "3.12"
+MODAL_PYTHON_VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
 MODAL_MAX_RUNTIME_MINUTES = 1440
 MODAL_MAX_TIMEOUT_SEC = 86400
 MODAL_MIN_TIMEOUT_SEC = 300
@@ -400,7 +402,10 @@ def modal_container_entry(
     in_dir = root / "in"
     out_dir = root / "out"
     ckpt_dir = root / "ckpt"
-    conf_path = MODAL_REMOTE_RCLONE_CONF
+    conf_path = "/tmp/.gpupie_modal_rclone.conf"
+    max_output_file_bytes = 2 * 1024 * 1024
+    max_total_output_bytes = 16 * 1024 * 1024
+    log_tail_chars = 8000
 
     _shutil.rmtree(root, ignore_errors=True)
     for directory in (code_dir, in_dir, out_dir, ckpt_dir):
@@ -469,9 +474,9 @@ def modal_container_entry(
             if not item.is_file() or item.is_symlink():
                 continue
             size = item.stat().st_size
-            if size > MODAL_MAX_OUTPUT_FILE_BYTES:
+            if size > max_output_file_bytes:
                 continue
-            if total_bytes + size > MODAL_MAX_TOTAL_OUTPUT_BYTES:
+            if total_bytes + size > max_total_output_bytes:
                 break
             rel = item.relative_to(out_dir).as_posix()
             output_files[rel] = item.read_bytes()
@@ -487,7 +492,7 @@ def modal_container_entry(
     payload: dict[str, Any] = {
         "exec_status": exec_status,
         "returncode": returncode,
-        "log_tail": combined_log[-MODAL_LOG_TAIL_CHARS:],
+        "log_tail": combined_log[-log_tail_chars:],
         "files": output_files,
         "elapsed_sec": elapsed_sec,
     }
@@ -585,11 +590,20 @@ class SdkModalBackend:
                     "startup_timeout": int(request.startup_timeout_sec),
                     "cpu": float(request.cpu_cores),
                     "memory": int(request.memory_mb),
+                    "serialized": True,
                 }
                 if request.gpu is not None:
                     fn_kwargs["gpu"] = request.gpu
 
-                remote_fn = app.function(**fn_kwargs)(modal_container_entry)
+                standalone_entry = types.FunctionType(
+                    modal_container_entry.__code__,
+                    {"__builtins__": __builtins__},
+                    name="gpupie_modal_entry",
+                    argdefs=modal_container_entry.__defaults__,
+                )
+                standalone_entry.__module__ = "__main__"
+                standalone_entry.__qualname__ = "gpupie_modal_entry"
+                remote_fn = app.function(**fn_kwargs)(standalone_entry)
                 client = modal_mod.Client.from_credentials(*credentials)
                 job_timeout = float(
                     max(MODAL_TIMEOUT_GRACE_SEC, int(request.timeout_sec) - MODAL_TIMEOUT_GRACE_SEC)

@@ -1075,6 +1075,8 @@ class ColabProvider:
 
         remaining_cu = _extract_remaining_cu(sub)
         if remaining_cu is None:
+            if isinstance(sub, dict) and sub.get("tier"):
+                return []
             raise ColabTransientError(
                 "get_subscription response missing compute units balance",
                 provider_signal="transient_schema_error",
