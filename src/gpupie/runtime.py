@@ -70,7 +70,7 @@ def build_runtime(
         else [
             LocalProvider(runs_root=runs_root),
             ModalProvider(rclone_config_path=effective_rclone),
-            ColabProvider(),
+            ColabProvider(rclone_config_path=effective_rclone),
             KaggleProvider(),
             HFJobsProvider(),
         ]

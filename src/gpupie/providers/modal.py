@@ -10,12 +10,14 @@ import threading
 import time
 import tomllib
 import types
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
 
+from gpupie.bundle import WorkspaceBundleError, pack_workspace_bundle
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -152,7 +154,7 @@ class ModalProviderError(RuntimeError):
         self.provider_signal = provider_signal
 
 
-class CodeBundleError(ValueError):
+class CodeBundleError(WorkspaceBundleError):
     pass
 
 
@@ -175,6 +177,7 @@ class ModalLaunchRequest:
     app_name: str = MODAL_APP_NAME
     keep_warm: int = 0
     min_containers: int = 0
+    pull_globs: tuple[str, ...] = ()
 
 
 @dataclass
@@ -314,35 +317,28 @@ def pack_code_bundle(
     max_file_bytes: int = MODAL_MAX_BUNDLE_FILE_BYTES,
     exclude_dirs: frozenset[str] = EXCLUDE_DIR_NAMES,
     exclude_suffixes: frozenset[str] = EXCLUDE_FILE_SUFFIXES,
+    extra_packages: Mapping[str, str | Path] | None = None,
+    include_paths: Sequence[str] | None = None,
+    extra_exclude_dirs: Sequence[str] | None = None,
 ) -> bytes:
     root_path = Path(root).expanduser().resolve()
     if not root_path.exists():
         raise CodeBundleError(f"Code root does not exist: {root_path}")
     if not root_path.is_dir():
         raise CodeBundleError(f"Code root is not a directory: {root_path}")
-
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for dirpath, dirnames, filenames in os.walk(root_path):
-            dirnames[:] = sorted(
-                d for d in dirnames if d not in exclude_dirs and not d.endswith(".egg-info")
-            )
-            current_dir = Path(dirpath)
-            for filename in sorted(filenames):
-                file_path = current_dir / filename
-                if file_path.is_symlink():
-                    continue
-                if file_path.suffix.lower() in exclude_suffixes:
-                    continue
-                size = file_path.stat().st_size
-                if size > max_file_bytes:
-                    rel = file_path.relative_to(root_path).as_posix()
-                    raise CodeBundleError(
-                        f"Code bundle file '{rel}' ({size} bytes) exceeds max {max_file_bytes} bytes"
-                    )
-                rel = file_path.relative_to(root_path).as_posix()
-                tf.add(file_path, arcname=rel, recursive=False)
-    return buf.getvalue()
+    try:
+        return pack_workspace_bundle(
+            root_path,
+            max_file_bytes=max_file_bytes,
+            exclude_dirs=exclude_dirs,
+            exclude_suffixes=exclude_suffixes,
+            extra_packages=extra_packages,
+            include_paths=include_paths,
+            extra_exclude_dirs=extra_exclude_dirs,
+            strict_max_size=True,
+        )
+    except WorkspaceBundleError as exc:
+        raise CodeBundleError(str(exc)) from exc
 
 
 def _collect_inline_inputs(spec: JobSpec, max_file_bytes: int = MODAL_MAX_INPUT_FILE_BYTES) -> dict[str, bytes]:
@@ -387,6 +383,7 @@ def modal_container_entry(
     job_timeout_sec: float,
     rclone_conf: bytes | None = None,
     work_root: str = MODAL_REMOTE_WORK_ROOT,
+    pull_globs: list[str] | tuple[str, ...] = (),
 ) -> dict[str, Any]:
     import io as _io
     import os as _os
@@ -426,6 +423,8 @@ def modal_container_entry(
 
     env = dict(_os.environ)
     env.update(env_vars)
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{code_dir}:{prev_pp}" if prev_pp else str(code_dir)
     env["MAGPIE_IN"] = str(in_dir)
     env["MAGPIE_OUT"] = str(out_dir)
     env["MAGPIE_CKPT"] = str(ckpt_dir)
@@ -481,6 +480,29 @@ def modal_container_entry(
             rel = item.relative_to(out_dir).as_posix()
             output_files[rel] = item.read_bytes()
             total_bytes += size
+
+        code_resolved = code_dir.resolve()
+        for pattern in pull_globs or ():
+            clean_pattern = str(pattern).strip().lstrip("/")
+            if not clean_pattern:
+                continue
+            for item in sorted(code_dir.glob(clean_pattern)):
+                if not item.is_file() or item.is_symlink():
+                    continue
+                resolved = item.resolve()
+                try:
+                    rel = resolved.relative_to(code_resolved).as_posix()
+                except ValueError:
+                    continue
+                if rel in output_files:
+                    continue
+                size = item.stat().st_size
+                if size > max_output_file_bytes:
+                    continue
+                if total_bytes + size > max_total_output_bytes:
+                    break
+                output_files[rel] = item.read_bytes()
+                total_bytes += size
     finally:
         if rclone_conf:
             try:
@@ -616,6 +638,8 @@ class SdkModalBackend:
                         dict(request.inputs),
                         job_timeout,
                         request.rclone_conf,
+                        MODAL_REMOTE_WORK_ROOT,
+                        list(request.pull_globs),
                     )
                     with self._lock:
                         run_state.call_obj = call
@@ -872,7 +896,18 @@ class ModalProvider:
         )
 
         code_root = self._resolve_code_root(spec)
-        code_bundle = pack_code_bundle(code_root)
+        raw_extra_packages = spec.code.extra.get("extra_packages")
+        extra_packages = raw_extra_packages if isinstance(raw_extra_packages, Mapping) else None
+        raw_include_paths = spec.code.extra.get("include_paths")
+        include_paths = list(raw_include_paths) if isinstance(raw_include_paths, (list, tuple)) else None
+        raw_exclude_dirs = spec.code.extra.get("exclude_dirs")
+        extra_exclude_dirs = list(raw_exclude_dirs) if isinstance(raw_exclude_dirs, (list, tuple)) else None
+        code_bundle = pack_code_bundle(
+            code_root,
+            extra_packages=extra_packages,
+            include_paths=include_paths,
+            extra_exclude_dirs=extra_exclude_dirs,
+        )
         inputs = _collect_inline_inputs(spec)
         packages = tuple(spec.env.packages) if spec.env.packages else MODAL_DEFAULT_PIP_PACKAGES
         deadline_ts = int(time.time() + spec.max_minutes * 60)
@@ -883,8 +918,13 @@ class ModalProvider:
             "MAGPIE_DEADLINE": str(deadline_ts),
         }
 
-        rclone_override = spec.extra.get("rclone_config") or spec.extra.get("rclone_conf_path")
+        rclone_override = (
+            spec.extra.get("rclone_config_path")
+            or spec.extra.get("rclone_config")
+            or spec.extra.get("rclone_conf_path")
+        )
         rclone_path = rclone_override if rclone_override is not None else self.rclone_config_path
+        pull_globs = tuple(str(g) for g in (spec.extra.get("pull_globs") or []) if str(g).strip())
 
         request = ModalLaunchRequest(
             job_id=spec.job_id,
@@ -904,6 +944,7 @@ class ModalProvider:
             app_name=self.app_name,
             keep_warm=0,
             min_containers=0,
+            pull_globs=pull_globs,
         )
 
         remote_id = self.backend.submit(request)
