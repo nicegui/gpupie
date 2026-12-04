@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -379,9 +380,40 @@ class JobRunner:
             "artifacts": result.artifacts,
         }
 
+    def reap_stale_slots(
+        self,
+        pending_timeout_sec: int = 300,
+        heartbeat_timeout_sec: int = 600,
+        check_pid: bool = True,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        reaped = self.ledger.reap_stale_slots(
+            pending_timeout_sec=pending_timeout_sec,
+            heartbeat_timeout_sec=heartbeat_timeout_sec,
+            check_pid=check_pid,
+            now=now,
+        )
+        for slot in reaped:
+            provider_name = str(slot.get("provider") or "")
+            provider = self.router.get_provider(provider_name)
+            stop_fn = getattr(provider, "stop_reaped_slot", None)
+            if callable(stop_fn):
+                try:
+                    stopped = bool(stop_fn(slot))
+                except Exception as exc:
+                    stopped = False
+                    print(
+                        f"[gpupie:reap] stop_reaped_slot failed for {provider_name} {slot.get('job_id')}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if stopped:
+                    slot["remote_stopped"] = True
+        return reaped
+
     def run(self, spec: JobSpec, now: datetime | None = None) -> RunResult:
         self.ledger.create_job(spec, state=JobState.RUNNING)
-        self.ledger.reap_stale_slots()
+        self.reap_stale_slots()
         with self._lock:
             cancel_event = self._cancel_events.setdefault(spec.job_id, threading.Event())
 
@@ -490,9 +522,24 @@ class JobRunner:
                 with self._lock:
                     self._active_handles[spec.job_id] = (quote.provider, handle)
 
+                recorded_handle_id = handle.remote_id
                 last_heartbeat = time.monotonic()
                 status = provider.poll(handle)
                 while status.state in (AttemptState.PENDING, AttemptState.RUNNING):
+                    status_app_id = status.extra.get("app_id") if isinstance(status.extra, dict) else None
+                    if (
+                        isinstance(status_app_id, str)
+                        and status_app_id.strip()
+                        and status_app_id.strip() != recorded_handle_id
+                    ):
+                        recorded_handle_id = status_app_id.strip()
+                        self.ledger.heartbeat_slot(
+                            quote.provider,
+                            spec.job_id,
+                            attempt_num,
+                            handle_id=recorded_handle_id,
+                        )
+                        last_heartbeat = time.monotonic()
                     if cancel_event.is_set():
                         provider.cancel(handle)
                         self._discard_lease(provider, borrowed_lease, handle)
@@ -775,7 +822,7 @@ class QueueScheduler:
         reap_providers: bool = False,
         reconcile_usage: bool = False,
     ) -> dict[str, Any]:
-        reaped_slots = self.runner.ledger.reap_stale_slots()
+        reaped_slots = self.runner.reap_stale_slots()
         reaped_orphans: dict[str, list[str]] = {}
         reconciled: dict[str, int] = {}
         dispatched: list[str] = []

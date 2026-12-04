@@ -424,6 +424,53 @@ def _resolve_modal_cli_bin(modal_bin: str | None = None) -> str | None:
     return shutil.which("modal")
 
 
+def stop_modal_app(
+    app_id: str,
+    *,
+    modal_bin: str | None = None,
+    profile: str | None = None,
+    timeout_sec: float = 15.0,
+) -> bool:
+    clean_id = str(app_id or "").strip()
+    if not clean_id or not clean_id.startswith("ap-"):
+        return False
+    resolved_bin = _resolve_modal_cli_bin(modal_bin)
+    if not resolved_bin:
+        print(
+            f"[gpupie:modal] modal CLI not found; cannot stop app {clean_id}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    cmd = [resolved_bin, "app", "stop", "-y", clean_id]
+    if profile:
+        cmd.extend(["--profile", profile])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except Exception as exc:
+        print(
+            f"[gpupie:modal] modal app stop {clean_id} failed: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        print(
+            f"[gpupie:modal] modal app stop {clean_id} failed: {detail}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return True
+
+
 def fetch_modal_billing_summary(
     period: str = "this month",
     *,
@@ -801,8 +848,10 @@ def modal_container_entry(
                         _vol = _vol_cls.from_name(cache_volume_name)
                         if hasattr(_vol, "commit"):
                             _vol.commit()
-            except Exception:
-                pass
+            except Exception as exc:
+                import sys as _sys
+
+                print(f"[gpupie:modal] vol.commit failed: {exc}", file=_sys.stderr, flush=True)
 
     elapsed_sec = round(max(0.0, _time.monotonic() - t0), 3)
     payload: dict[str, Any] = {
@@ -851,6 +900,7 @@ class _SdkRunState:
     started_monotonic: float
     result: ModalPollResult = field(default_factory=lambda: ModalPollResult(state=AttemptState.PENDING))
     call_obj: Any = None
+    app_id: str | None = None
     cancelled: bool = False
 
 
@@ -957,6 +1007,10 @@ class SdkModalBackend:
                     max(MODAL_TIMEOUT_GRACE_SEC, int(request.timeout_sec) - MODAL_TIMEOUT_GRACE_SEC)
                 )
                 with app.run(client=client):
+                    app_id = getattr(app, "app_id", None)
+                    if isinstance(app_id, str) and app_id.strip():
+                        with self._lock:
+                            run_state.app_id = app_id.strip()
                     call = remote_fn.spawn(
                         request.code_bundle,
                         list(request.entry),
@@ -1056,7 +1110,10 @@ class SdkModalBackend:
                     state=run_state.result.state,
                     elapsed_sec=max(0.0, time.monotonic() - run_state.started_monotonic),
                     log_tail=run_state.result.log_tail,
+                    extra={"app_id": run_state.app_id} if run_state.app_id else {},
                 )
+            if run_state.app_id and "app_id" not in run_state.result.extra:
+                run_state.result.extra["app_id"] = run_state.app_id
             return run_state.result
 
     def cancel(self, remote_id: str) -> None:
@@ -1115,6 +1172,7 @@ class ModalProvider:
         cache_mount_path: str = MODAL_DEFAULT_CACHE_MOUNT_PATH,
         backend: ModalBackend | None = None,
         billing_fetcher: Callable[[str], Mapping[str, Any] | None] | None = None,
+        app_stopper: Callable[[str], bool] | None = None,
         enable_billing_api: bool | None = None,
         billing_period: str = "this month",
     ) -> None:
@@ -1129,6 +1187,7 @@ class ModalProvider:
         self.cache_volume_name = cache_volume_name
         self.cache_mount_path = cache_mount_path
         self.billing_fetcher = billing_fetcher
+        self.app_stopper = app_stopper
         self.billing_period = billing_period
         if enable_billing_api is None:
             self.enable_billing_api = billing_fetcher is not None or backend is None
@@ -1241,8 +1300,15 @@ class ModalProvider:
         packages = tuple(spec.env.packages) if spec.env.packages else MODAL_DEFAULT_PIP_PACKAGES
         deadline_ts = int(time.time() + spec.max_minutes * 60)
 
+        raw_cache_vol = spec.extra.get("cache_volume_name")
+        cache_volume_name = (
+            raw_cache_vol.strip()
+            if isinstance(raw_cache_vol, str) and raw_cache_vol.strip()
+            else self.cache_volume_name
+        )
+
         env_vars: dict[str, str] = {}
-        if self.cache_volume_name:
+        if cache_volume_name:
             env_vars.update(_cache_env_vars(self.cache_mount_path))
         extra_env = spec.extra.get("env")
         if isinstance(extra_env, Mapping):
@@ -1286,7 +1352,7 @@ class ModalProvider:
             keep_warm=0,
             min_containers=0,
             pull_globs=pull_globs,
-            cache_volume_name=self.cache_volume_name,
+            cache_volume_name=cache_volume_name,
             cache_mount_path=self.cache_mount_path,
         )
 
@@ -1415,6 +1481,24 @@ class ModalProvider:
             tracked = self._runs.get(h.remote_id)
             if tracked is not None:
                 tracked.active = False
+
+    def stop_reaped_slot(self, slot: Mapping[str, Any]) -> bool:
+        reason = str(slot.get("reason") or "")
+        if reason not in ("dead_pid", "heartbeat_timeout"):
+            return False
+        app_id = str(slot.get("app_id") or slot.get("handle_id") or "").strip()
+        if not app_id or not app_id.startswith("ap-"):
+            return False
+        stopper = self.app_stopper or stop_modal_app
+        try:
+            return bool(stopper(app_id))
+        except Exception as exc:
+            print(
+                f"[gpupie:modal] failed to stop reaped app {app_id}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
 
     def reap_orphans(self) -> list[str]:
         active_remote = self.backend.list_active()

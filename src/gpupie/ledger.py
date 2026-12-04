@@ -582,17 +582,28 @@ class Ledger:
         job_id: str,
         attempt: int,
         now: datetime | None = None,
+        handle_id: str | None = None,
     ) -> None:
         now_iso = _dt_to_iso(now or utc_now())
         with self._connection() as conn:
-            conn.execute(
-                """
-                UPDATE active_slots
-                SET heartbeat_at = ?
-                WHERE provider = ? AND job_id = ? AND attempt = ?
-                """,
-                (now_iso, provider, job_id, attempt),
-            )
+            if handle_id is not None:
+                conn.execute(
+                    """
+                    UPDATE active_slots
+                    SET heartbeat_at = ?, handle_id = ?
+                    WHERE provider = ? AND job_id = ? AND attempt = ?
+                    """,
+                    (now_iso, handle_id, provider, job_id, attempt),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE active_slots
+                    SET heartbeat_at = ?
+                    WHERE provider = ? AND job_id = ? AND attempt = ?
+                    """,
+                    (now_iso, provider, job_id, attempt),
+                )
 
     def reap_stale_slots(
         self,

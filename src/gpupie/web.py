@@ -185,7 +185,7 @@ def build_job_detail_payload(runtime: Runtime, job_id: str) -> dict[str, Any] | 
 
 
 def reap_all_providers(runtime: Runtime) -> dict[str, Any]:
-    reaped_slots = runtime.ledger.reap_stale_slots()
+    reaped_slots = runtime.runner.reap_stale_slots()
     reaped: dict[str, list[str]] = {}
     errors: dict[str, str] = {}
     for provider in runtime.providers:

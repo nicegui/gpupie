@@ -45,6 +45,7 @@ from gpupie.providers.modal import (
     modal_container_entry,
     pack_code_bundle,
     resolve_modal_credentials,
+    stop_modal_app,
 )
 from gpupie.router import Router
 from gpupie.runner import JobRunner
@@ -790,6 +791,7 @@ def test_modal_container_entry_standalone_honors_limits(tmp_path: Path) -> None:
 def test_modal_container_entry_commits_cache_volume_when_remote(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     import types
 
@@ -861,6 +863,7 @@ def test_modal_container_entry_commits_cache_volume_when_remote(
     assert committed == ["qstrategy-feature-cache", "qstrategy-feature-cache"]
 
     raise_on_commit = True
+    capsys.readouterr()
     payload_err = standalone_entry(
         bundle,
         [sys.executable, "ok.py"],
@@ -876,6 +879,8 @@ def test_modal_container_entry_commits_cache_volume_when_remote(
         "qstrategy-feature-cache",
     )
     assert payload_err["exec_status"] == "OK"
+    commit_err_stderr = capsys.readouterr().err
+    assert "[gpupie:modal] vol.commit failed: transient commit error" in commit_err_stderr
     raise_on_commit = False
 
     committed.clear()
@@ -1014,3 +1019,248 @@ def test_modal_cpu_8_quote_and_sdk_allocation(
     assert provider.poll(handle).state == AttemptState.SUCCEEDED
     assert captured_fn_kwargs[0]["cpu"] == pytest.approx(8.0)
     assert captured_fn_kwargs[0]["gpu"] == "L4"
+
+
+def test_launch_honors_spec_extra_cache_volume_name_override(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "run.py").write_text("print('ok')\n", encoding="utf-8")
+
+    backend = FakeModalBackend(tmp_path / "work1", execute_locally=False)
+    provider = ModalProvider(backend=backend, cache_volume_name="default-vol", cache_mount_path="/cache")
+
+    spec_override = JobSpec(
+        job_id="job-vol-override",
+        entry=[sys.executable, "run.py"],
+        code=CodeRef(uri=str(code_dir)),
+        resources=ResourceReq(gpu="l4", min_vram_gb=24),
+        max_minutes=30,
+        extra={"cache_volume_name": "qstrategy-feature-cache"},
+    )
+    provider.launch(spec_override)
+    assert backend.requests[0].cache_volume_name == "qstrategy-feature-cache"
+    assert backend.requests[0].env["GPUPIE_CACHE_DIR"] == "/cache"
+
+    spec_blank = JobSpec(
+        job_id="job-vol-blank",
+        entry=[sys.executable, "run.py"],
+        code=CodeRef(uri=str(code_dir)),
+        resources=ResourceReq(gpu="l4", min_vram_gb=24),
+        max_minutes=30,
+        extra={"cache_volume_name": "   "},
+    )
+    provider.launch(spec_blank)
+    assert backend.requests[1].cache_volume_name == "default-vol"
+
+    no_default_backend = FakeModalBackend(tmp_path / "work2", execute_locally=False)
+    no_default_provider = ModalProvider(backend=no_default_backend, cache_volume_name=None, cache_mount_path="/cache")
+    no_default_provider.launch(spec_override)
+    assert no_default_backend.requests[0].cache_volume_name == "qstrategy-feature-cache"
+    assert no_default_backend.requests[0].env["GPUPIE_CACHE_DIR"] == "/cache"
+
+
+def test_stop_modal_app_cli_and_error_handling(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess as _subprocess
+
+    invoked_cmds: list[list[str]] = []
+
+    def _ok_run(cmd: list[str], **kwargs: Any) -> Any:
+        invoked_cmds.append(cmd)
+        return _subprocess.CompletedProcess(cmd, 0, stdout="Stopped app\n", stderr="")
+
+    monkeypatch.setattr("gpupie.providers.modal.subprocess.run", _ok_run)
+    assert stop_modal_app("ap-abc123", modal_bin="/usr/local/bin/modal") is True
+    assert invoked_cmds == [["/usr/local/bin/modal", "app", "stop", "-y", "ap-abc123"]]
+
+    assert stop_modal_app("pending-job-1", modal_bin="/usr/local/bin/modal") is False
+    assert stop_modal_app("modal-job-1-abcd1234", modal_bin="/usr/local/bin/modal") is False
+    assert len(invoked_cmds) == 1
+
+    def _fail_run(cmd: list[str], **kwargs: Any) -> Any:
+        return _subprocess.CompletedProcess(cmd, 1, stdout="", stderr="app not found")
+
+    monkeypatch.setattr("gpupie.providers.modal.subprocess.run", _fail_run)
+    assert stop_modal_app("ap-missing", modal_bin="/usr/local/bin/modal") is False
+    assert "[gpupie:modal] modal app stop ap-missing failed: app not found" in capsys.readouterr().err
+
+    def _boom_run(cmd: list[str], **kwargs: Any) -> Any:
+        raise OSError("exec failed")
+
+    monkeypatch.setattr("gpupie.providers.modal.subprocess.run", _boom_run)
+    assert stop_modal_app("ap-boom", modal_bin="/usr/local/bin/modal") is False
+    assert "[gpupie:modal] modal app stop ap-boom failed: exec failed" in capsys.readouterr().err
+
+
+def test_reap_dead_pid_stops_orphan_modal_app_and_records_sdk_app_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess as _subprocess
+    import threading as _threading
+    import time as _time
+    import types as _types
+
+    from gpupie.models import JobState, utc_now
+    from gpupie.runtime import Runtime
+    from gpupie.web import reap_all_providers
+
+    proc = _subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait(timeout=10)
+    dead_pid = proc.pid
+
+    ledger = Ledger(tmp_path / "modal-reap.db")
+    ledger.upsert_pool(_modal_pool())
+
+    stopped_apps: list[str] = []
+
+    def _stopper(app_id: str) -> bool:
+        if app_id == "ap-raises":
+            raise RuntimeError("cli crashed")
+        stopped_apps.append(app_id)
+        return True
+
+    provider = ModalProvider(backend=FakeModalBackend(tmp_path / "work"), app_stopper=_stopper)
+    router = Router(providers=[provider], ledger=ledger)
+    runner = JobRunner(router=router, ledger=ledger, outputs_root=tmp_path / "outputs", poll_interval_sec=0.01)
+    runtime = Runtime(ledger=ledger, router=router, runner=runner, providers=[provider])
+
+    now_iso = utc_now().isoformat()
+    for job_id, handle_id in [
+        ("job-dead-modal", "ap-orphan1234"),
+        ("job-dead-pending", "pending-job-dead-pending-1"),
+        ("job-dead-boom", "ap-raises"),
+    ]:
+        ledger.create_job(JobSpec(job_id=job_id, entry=["echo", "x"]), state=JobState.RUNNING)
+        with ledger._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO active_slots (provider, job_id, attempt, handle_id, acquired_at, pid, heartbeat_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                ("modal", job_id, 1, handle_id, now_iso, dead_pid, now_iso),
+            )
+
+    payload = reap_all_providers(runtime)
+    by_job = {item["job_id"]: item for item in payload["reaped_slots"]}
+    assert set(by_job) == {"job-dead-modal", "job-dead-pending", "job-dead-boom"}
+    assert by_job["job-dead-modal"]["reason"] == "dead_pid"
+    assert by_job["job-dead-modal"].get("remote_stopped") is True
+    assert by_job["job-dead-pending"].get("remote_stopped") is None
+    assert by_job["job-dead-boom"].get("remote_stopped") is None
+    assert stopped_apps == ["ap-orphan1234"]
+    assert "[gpupie:modal] failed to stop reaped app ap-raises: cli crashed" in capsys.readouterr().err
+
+    gate = _threading.Event()
+    observed_slot_handles: list[str] = []
+
+    class _FakeImage:
+        @classmethod
+        def debian_slim(cls, python_version: str) -> _FakeImage:
+            return cls()
+
+        def apt_install(self, *pkgs: str) -> _FakeImage:
+            return self
+
+        def pip_install(self, *pkgs: str) -> _FakeImage:
+            return self
+
+    class _FakeCall:
+        def get(self) -> dict[str, Any]:
+            gate.wait(timeout=5.0)
+            return {"exec_status": "OK", "returncode": 0, "log_tail": "done", "files": {}, "elapsed_sec": 1.0}
+
+        def cancel(self) -> None:
+            gate.set()
+
+    class _FakeRemoteFn:
+        def spawn(self, *args: Any) -> _FakeCall:
+            return _FakeCall()
+
+    class _FakeRunCtx:
+        def __init__(self, app: Any) -> None:
+            self._app = app
+
+        def __enter__(self) -> None:
+            self._app.app_id = "ap-live9876"
+            return None
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    class _FakeApp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.app_id: str | None = None
+
+        def function(self, **kwargs: Any) -> Any:
+            return lambda fn: _FakeRemoteFn()
+
+        def run(self, client: Any = None) -> _FakeRunCtx:
+            return _FakeRunCtx(self)
+
+    class _FakeClient:
+        @classmethod
+        def from_credentials(cls, token_id: str, token_secret: str) -> _FakeClient:
+            return cls()
+
+    class _FakeVolume:
+        @classmethod
+        def from_name(cls, name: str, create_if_missing: bool = False) -> str:
+            return f"vol:{name}"
+
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-secret")
+    monkeypatch.setitem(
+        sys.modules,
+        "modal",
+        _types.SimpleNamespace(App=_FakeApp, Image=_FakeImage, Client=_FakeClient, Volume=_FakeVolume),
+    )
+
+    code_dir = tmp_path / "sdk_code"
+    code_dir.mkdir()
+    (code_dir / "run.py").write_text("print('ok')\n", encoding="utf-8")
+
+    sdk_ledger = Ledger(tmp_path / "sdk-app-id.db")
+    sdk_ledger.upsert_pool(_modal_pool())
+    sdk_provider = ModalProvider(backend=SdkModalBackend(), app_stopper=_stopper)
+    sdk_router = Router(providers=[sdk_provider], ledger=sdk_ledger)
+    sdk_runner = JobRunner(
+        router=sdk_router,
+        ledger=sdk_ledger,
+        outputs_root=tmp_path / "sdk_outputs",
+        poll_interval_sec=0.01,
+    )
+
+    spec = JobSpec(
+        job_id="job-sdk-appid",
+        entry=[sys.executable, "run.py"],
+        code=CodeRef(uri=str(code_dir)),
+        resources=ResourceReq(gpu="l4", min_vram_gb=24),
+        max_minutes=30,
+    )
+
+    result_box: list[Any] = []
+    t = _threading.Thread(target=lambda: result_box.append(sdk_runner.run(spec)), daemon=True)
+    t.start()
+    try:
+        for _ in range(200):
+            with sdk_ledger._connection() as conn:
+                row = conn.execute(
+                    "SELECT handle_id FROM active_slots WHERE job_id = ?",
+                    ("job-sdk-appid",),
+                ).fetchone()
+            if row is not None and row["handle_id"] == "ap-live9876":
+                observed_slot_handles.append(row["handle_id"])
+                break
+            _time.sleep(0.01)
+    finally:
+        gate.set()
+        t.join(timeout=5.0)
+
+    assert observed_slot_handles == ["ap-live9876"]
+    assert len(result_box) == 1
+    assert result_box[0].status == "ok"
