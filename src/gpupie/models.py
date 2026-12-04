@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 StoreURI = str
 GpuType = Literal["none", "mps", "t4", "l4", "a10", "a10g", "l40s", "a100-40", "a100-80", "h100"]
+BillingSource = Literal["actual_api", "estimated_local", "mixed", "none"]
 
 
 def utc_now() -> datetime:
@@ -283,6 +284,62 @@ class UsageEvent(BaseModel):
     unit: str
     source: Literal["metered", "reconciled"] = "metered"
     recorded_at: datetime = Field(default_factory=utc_now)
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class SkuSpend(BaseModel):
+    sku: str
+    unit: str
+    metered_units: float = 0.0
+    est_usd: float = 0.0
+    jobs_count: int = 0
+    events_count: int = 0
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class PoolSpend(BaseModel):
+    pool: str
+    provider: str
+    unit: str
+    metered_units: float = 0.0
+    reconciled_units: float | None = None
+    est_usd: float = 0.0
+    actual_usd: float | None = None
+    billing_source: BillingSource = "none"
+    cash_equiv_rate: float = 0.0
+    is_cash: bool = False
+    jobs_count: int = 0
+    events_count: int = 0
+    by_sku: dict[str, SkuSpend] = Field(default_factory=dict)
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProviderSpend(BaseModel):
+    provider: str
+    metered_by_unit: dict[str, float] = Field(default_factory=dict)
+    est_usd: float = 0.0
+    actual_usd: float | None = None
+    billing_source: BillingSource = "none"
+    jobs_count: int = 0
+    events_count: int = 0
+    pools: dict[str, PoolSpend] = Field(default_factory=dict)
+    by_sku: dict[str, SkuSpend] = Field(default_factory=dict)
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class SpendSummary(BaseModel):
+    generated_at: datetime = Field(default_factory=utc_now)
+    since: datetime | None = None
+    until: datetime | None = None
+    provider_filter: str | None = None
+    pool_filter: str | None = None
+    metered_by_unit: dict[str, float] = Field(default_factory=dict)
+    est_usd: float = 0.0
+    actual_usd: float | None = None
+    billing_source: BillingSource = "none"
+    jobs_count: int = 0
+    events_count: int = 0
+    providers: dict[str, ProviderSpend] = Field(default_factory=dict)
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
