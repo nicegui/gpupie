@@ -4,6 +4,7 @@ import argparse
 import json
 import shlex
 import sys
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import yaml
 from gpupie.mcp_server import GpupieMCPTools, run_mcp_server
 from gpupie.models import CodeRef, JobSpec, JobState, ResourceReq
 from gpupie.runtime import build_runtime
+from gpupie.web import create_server
 
 
 def _load_spec_from_args(args: argparse.Namespace) -> JobSpec:
@@ -94,6 +96,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_spec_flags(p_explain)
 
     sub.add_parser("mcp")
+
+    p_ui = sub.add_parser("ui")
+    p_ui.add_argument("--host", type=str, default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=7865)
+    p_ui.add_argument("--open", action="store_true")
     return parser
 
 
@@ -144,6 +151,21 @@ def main(argv: list[str] | None = None) -> int:
         spec = _load_spec_from_args(args)
         plan = rt.router.explain(spec)
         _print_json(plan.model_dump(mode="json"))
+        return 0
+
+    if args.command == "ui":
+        server = create_server(rt, host=args.host, port=args.port)
+        actual_host, actual_port = server.server_address[:2]
+        url = f"http://{actual_host}:{actual_port}"
+        print(f"gpupie dashboard listening on {url}", flush=True)
+        if args.open:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
         return 0
 
     return 2

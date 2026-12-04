@@ -505,12 +505,41 @@ class Ledger:
                 "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
+            if not rows:
+                return []
+            job_ids = [row["job_id"] for row in rows]
+            placeholders = ",".join("?" for _ in job_ids)
+            attempt_rows = conn.execute(
+                f"SELECT * FROM attempts WHERE job_id IN ({placeholders}) ORDER BY attempt ASC",
+                job_ids,
+            ).fetchall()
+            attempts_by_job: dict[str, list[AttemptRecord]] = {jid: [] for jid in job_ids}
+            for arow in attempt_rows:
+                attempts_by_job[arow["job_id"]].append(
+                    AttemptRecord(
+                        job_id=arow["job_id"],
+                        attempt=arow["attempt"],
+                        provider=arow["provider"],
+                        sku=arow["sku"],
+                        pool=arow["pool"],
+                        state=AttemptState(arow["state"]),
+                        exit_code=arow["exit_code"],
+                        failure=FailureClass(arow["failure"]) if arow["failure"] else None,
+                        started_at=_iso_to_dt(arow["started_at"]) or utc_now(),
+                        finished_at=_iso_to_dt(arow["finished_at"]),
+                        elapsed_sec=arow["elapsed_sec"],
+                        cost_units=arow["cost_units"],
+                        log_tail=arow["log_tail"],
+                        extra=json.loads(arow["extra_json"] or "{}"),
+                    )
+                )
             return [
                 {
                     "job_id": row["job_id"],
                     "state": JobState(row["state"]),
                     "spec": JobSpec.model_validate_json(row["spec_json"]),
                     "result": RunResult.model_validate_json(row["result_json"]) if row["result_json"] else None,
+                    "attempts": attempts_by_job.get(row["job_id"], []),
                     "created_at": _iso_to_dt(row["created_at"]),
                     "updated_at": _iso_to_dt(row["updated_at"]),
                 }
