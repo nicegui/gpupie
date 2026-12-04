@@ -35,6 +35,7 @@ from gpupie.models import (
     utc_now,
 )
 from gpupie.router import compute_shadow_rate, gpu_matches
+from gpupie.telemetry import sanitize_telemetry
 
 MODAL_POOL_NAME = "modal-free"
 MODAL_APP_NAME = "gpupie-modal-runner"
@@ -295,6 +296,7 @@ class ModalPollResult:
     message: str = ""
     log_tail: str = ""
     outputs: dict[str, bytes] = field(default_factory=dict)
+    telemetry: dict[str, float] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -495,10 +497,12 @@ def modal_container_entry(
     log_tail_chars: int = MODAL_LOG_TAIL_CHARS,
 ) -> dict[str, Any]:
     import io as _io
+    import math as _math
     import os as _os
     import shutil as _shutil
     import subprocess as _subprocess
     import tarfile as _tarfile
+    import threading as _threading
     import time as _time
     from pathlib import Path as _Path
 
@@ -541,6 +545,67 @@ def modal_container_entry(
     provider_signal: str | None = None
     error: str | None = None
     output_files: dict[str, bytes] = {}
+    telemetry: dict[str, float] = {}
+
+    _tel_stop = _threading.Event()
+    _tel_lock = _threading.Lock()
+    _gpu_utils: list[float] = []
+    _vram_peaks_gb: list[float] = []
+    _cpu_utils: list[float] = []
+
+    def _sample_once() -> None:
+        try:
+            if _shutil.which("nvidia-smi"):
+                smi = _subprocess.run(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=utilization.gpu,memory.used",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                if smi.returncode == 0 and smi.stdout:
+                    row_utils: list[float] = []
+                    row_mems: list[float] = []
+                    for raw_line in smi.stdout.splitlines():
+                        parts = [p.strip() for p in raw_line.split(",")]
+                        if len(parts) < 2:
+                            continue
+                        try:
+                            u = float(parts[0])
+                            m = float(parts[1])
+                        except ValueError:
+                            continue
+                        if _math.isfinite(u) and _math.isfinite(m) and u >= 0.0 and m >= 0.0:
+                            row_utils.append(min(100.0, u))
+                            row_mems.append(m)
+                    if row_utils:
+                        with _tel_lock:
+                            _gpu_utils.append(sum(row_utils) / len(row_utils))
+                            _vram_peaks_gb.append(max(row_mems) / 1024.0)
+        except Exception:
+            pass
+        try:
+            cpu_pct = (_os.getloadavg()[0] / max(1, _os.cpu_count() or 1)) * 100.0
+            if _math.isfinite(cpu_pct):
+                with _tel_lock:
+                    _cpu_utils.append(min(100.0, max(0.0, cpu_pct)))
+        except Exception:
+            pass
+
+    def _sample_loop() -> None:
+        try:
+            if _tel_stop.wait(0.2):
+                return
+            while not _tel_stop.is_set():
+                _sample_once()
+                if _tel_stop.wait(5.0):
+                    break
+        except Exception:
+            return
 
     try:
         if rclone_conf:
@@ -550,6 +615,8 @@ def modal_container_entry(
             _os.chmod(conf_path, 0o600)
             env["RCLONE_CONFIG"] = conf_path
 
+        _tel_thread = _threading.Thread(target=_sample_loop, daemon=True)
+        _tel_thread.start()
         try:
             proc = _subprocess.run(
                 list(entry),
@@ -573,6 +640,20 @@ def modal_container_entry(
             else:
                 combined_log = raw_out or ""
             error = f"Modal job timed out after {job_timeout_sec:.0f}s"
+        finally:
+            _tel_stop.set()
+            _tel_thread.join(timeout=1.0)
+            with _tel_lock:
+                _empty = not _gpu_utils and not _cpu_utils
+            if _empty:
+                _sample_once()
+            with _tel_lock:
+                if _gpu_utils:
+                    telemetry["gpu_util_avg"] = round(sum(_gpu_utils) / len(_gpu_utils), 2)
+                if _vram_peaks_gb:
+                    telemetry["vram_peak_gb"] = round(max(_vram_peaks_gb), 3)
+                if _cpu_utils:
+                    telemetry["cpu_util_avg"] = round(sum(_cpu_utils) / len(_cpu_utils), 2)
 
         total_bytes = 0
         for item in sorted(out_dir.rglob("*")):
@@ -623,6 +704,7 @@ def modal_container_entry(
         "log_tail": combined_log[-log_tail_chars:],
         "files": output_files,
         "elapsed_sec": elapsed_sec,
+        "telemetry": telemetry,
     }
     if provider_signal:
         payload["provider_signal"] = provider_signal
@@ -801,6 +883,7 @@ class SdkModalBackend:
                 rc = int(payload.get("returncode", 0 if exec_status == "OK" else 1))
                 log_tail = str(payload.get("log_tail") or "")
                 outputs = payload.get("files") if isinstance(payload.get("files"), dict) else {}
+                telemetry = sanitize_telemetry(payload.get("telemetry"))
                 signal = payload.get("provider_signal")
                 error_msg = str(payload.get("error") or "")
 
@@ -822,6 +905,7 @@ class SdkModalBackend:
                         message=error_msg,
                         log_tail=log_tail,
                         outputs=outputs,
+                        telemetry=telemetry,
                     )
             except Exception as exc:
                 elapsed = max(0.0, time.monotonic() - run_state.started_monotonic)
@@ -1157,6 +1241,7 @@ class ModalProvider:
             provider_signal=res.provider_signal,
             elapsed_sec=res.elapsed_sec,
             message=res.message,
+            telemetry=sanitize_telemetry(res.telemetry),
             extra=dict(res.extra),
         )
 

@@ -37,6 +37,7 @@ from gpupie.models import (
     utc_now,
 )
 from gpupie.router import compute_shadow_rate
+from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
 
 MCP_URL = os.environ.get("COLAB_MCP_URL", "https://colaboratory.googleapis.com/mcp")
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -785,6 +786,7 @@ class ColabProvider:
         pid_path = f"{remote_root}/attempt_{attempt}.pid"
         log_path = f"{remote_root}/attempt_{attempt}.log"
         rc_path = f"{remote_root}/attempt_{attempt}.rc"
+        telemetry_path = f"{remote_root}/.gpupie_telemetry.json"
 
         raw_extra_packages = spec.code.extra.get("extra_packages")
         extra_packages = raw_extra_packages if isinstance(raw_extra_packages, Mapping) else None
@@ -853,20 +855,27 @@ class ColabProvider:
                 "        pass\n"
                 "sys.exit(rc)\n"
             )
-            wrapped_cmd = (
-                f"trap 'rm -f {shlex.quote(rclone_remote_path)}' EXIT INT TERM; "
-                f"python3 -c {shlex.quote(py_wrap)} > {shlex.quote(log_path)} 2>&1; "
-                f"rc=$?; rm -f {shlex.quote(rclone_remote_path)}; echo $rc > {shlex.quote(rc_path)}"
+            wrapped_cmd = build_colab_telemetry_wrapper(
+                f"python3 -c {shlex.quote(py_wrap)}",
+                telemetry_path=telemetry_path,
+                log_path=log_path,
+                rc_path=rc_path,
+                cleanup_path=rclone_remote_path,
             )
         else:
-            wrapped_cmd = f"{shell_cmd} > {shlex.quote(log_path)} 2>&1; echo $? > {shlex.quote(rc_path)}"
+            wrapped_cmd = build_colab_telemetry_wrapper(
+                shell_cmd,
+                telemetry_path=telemetry_path,
+                log_path=log_path,
+                rc_path=rc_path,
+            )
         launch_code = (
             "import os, subprocess\n"
             f"env = os.environ.copy()\n"
             f"env.update({env_vars!r})\n"
             "prev_pp = env.get('PYTHONPATH', '')\n"
             f"env['PYTHONPATH'] = f'{code_dir}:{{prev_pp}}' if prev_pp else {code_dir!r}\n"
-            f"for p in ({rc_path!r}, {pid_path!r}):\n"
+            f"for p in ({rc_path!r}, {pid_path!r}, {telemetry_path!r}):\n"
             "    if os.path.exists(p):\n"
             "        os.remove(p)\n"
             f"proc = subprocess.Popen(['bash', '-lc', {wrapped_cmd!r}], cwd={code_dir!r}, env=env, start_new_session=True)\n"
@@ -899,6 +908,7 @@ class ColabProvider:
                 "pid_path": pid_path,
                 "log_path": log_path,
                 "rc_path": rc_path,
+                "telemetry_path": telemetry_path,
                 "code_dir": code_dir,
                 "in_dir": in_dir,
                 "out_dir": out_dir,
@@ -916,12 +926,14 @@ class ColabProvider:
         runtime_name = str(h.extra.get("runtime_name") or h.remote_id)
         rc_path = str(h.extra.get("rc_path") or "")
         pid_path = str(h.extra.get("pid_path") or "")
+        telemetry_path = str(h.extra.get("telemetry_path") or "")
         pid = h.extra.get("pid")
 
         poll_code = (
             "import json, os\n"
             f"rc_path = {rc_path!r}\n"
             f"pid_path = {pid_path!r}\n"
+            f"telemetry_path = {telemetry_path!r}\n"
             f"pid = {pid!r}\n"
             "done = os.path.exists(rc_path)\n"
             "rc = None\n"
@@ -940,7 +952,13 @@ class ColabProvider:
             "        alive = False\n"
             "    except PermissionError:\n"
             "        alive = True\n"
-            "print(json.dumps({'done': done, 'rc': rc, 'alive': alive}))\n"
+            "telemetry = None\n"
+            "if done and telemetry_path and os.path.exists(telemetry_path):\n"
+            "    try:\n"
+            "        telemetry = json.loads(open(telemetry_path, 'r', encoding='utf-8').read())\n"
+            "    except Exception:\n"
+            "        telemetry = None\n"
+            "print(json.dumps({'done': done, 'rc': rc, 'alive': alive, 'telemetry': telemetry}))\n"
         )
         try:
             res = self._execute_on_handle(h, poll_code, timeout_sec=30)
@@ -972,9 +990,20 @@ class ColabProvider:
         if payload.get("done"):
             self._active_runtimes.discard(runtime_name)
             rc = int(payload.get("rc", 1))
+            telemetry = parse_colab_telemetry(payload.get("telemetry"))
             if rc == 0:
-                return AttemptStatus(state=AttemptState.SUCCEEDED, exit_code=0, elapsed_sec=elapsed)
-            return AttemptStatus(state=AttemptState.FAILED, exit_code=rc, elapsed_sec=elapsed)
+                return AttemptStatus(
+                    state=AttemptState.SUCCEEDED,
+                    exit_code=0,
+                    elapsed_sec=elapsed,
+                    telemetry=telemetry,
+                )
+            return AttemptStatus(
+                state=AttemptState.FAILED,
+                exit_code=rc,
+                elapsed_sec=elapsed,
+                telemetry=telemetry,
+            )
 
         if payload.get("alive"):
             return AttemptStatus(state=AttemptState.RUNNING, elapsed_sec=elapsed)

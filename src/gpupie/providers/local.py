@@ -27,6 +27,7 @@ from gpupie.models import (
     utc_now,
 )
 from gpupie.router import gpu_matches
+from gpupie.telemetry import TelemetrySampler
 
 DEFAULT_RUNS_ROOT = Path.home() / ".local" / "share" / "gpupie" / "runs"
 
@@ -160,6 +161,8 @@ class LocalProvider:
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
         self._started_monotonic: dict[str, float] = {}
         self._log_handles: dict[str, object] = {}
+        self._samplers: dict[str, TelemetrySampler] = {}
+        self._telemetry: dict[str, dict[str, float]] = {}
 
     def _build_skus(self) -> list[SkuSpec]:
         skus = [
@@ -334,6 +337,10 @@ class LocalProvider:
         self._procs[remote_id] = proc
         self._started_monotonic[remote_id] = time.monotonic()
         self._log_handles[remote_id] = log_file
+        try:
+            self._samplers[remote_id] = TelemetrySampler().start()
+        except Exception:
+            pass
 
         default_sku = (
             "local-mps"
@@ -363,16 +370,24 @@ class LocalProvider:
             pid = h.extra.get("pid")
             if isinstance(pid, int) and self._pid_alive(pid):
                 return AttemptStatus(state=AttemptState.RUNNING, elapsed_sec=elapsed)
-            return AttemptStatus(state=AttemptState.FAILED, exit_code=-1, elapsed_sec=elapsed, message="process handle lost")
+            telemetry = self._stop_sampler(h.remote_id)
+            return AttemptStatus(
+                state=AttemptState.FAILED,
+                exit_code=-1,
+                elapsed_sec=elapsed,
+                message="process handle lost",
+                telemetry=telemetry,
+            )
 
         rc = proc.poll()
         if rc is None:
             return AttemptStatus(state=AttemptState.RUNNING, elapsed_sec=elapsed)
 
         self._close_log_handle(h.remote_id)
+        telemetry = self._stop_sampler(h.remote_id)
         if rc == 0:
-            return AttemptStatus(state=AttemptState.SUCCEEDED, exit_code=0, elapsed_sec=elapsed)
-        return AttemptStatus(state=AttemptState.FAILED, exit_code=rc, elapsed_sec=elapsed)
+            return AttemptStatus(state=AttemptState.SUCCEEDED, exit_code=0, elapsed_sec=elapsed, telemetry=telemetry)
+        return AttemptStatus(state=AttemptState.FAILED, exit_code=rc, elapsed_sec=elapsed, telemetry=telemetry)
 
     def logs(self, h: Handle, tail: int = 200) -> str:
         log_path_str = h.extra.get("log_path")
@@ -426,6 +441,7 @@ class LocalProvider:
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
             except ProcessLookupError:
                 pass
+        self._stop_sampler(h.remote_id)
 
     def reap_orphans(self) -> list[str]:
         reaped: list[str] = []
@@ -452,6 +468,17 @@ class LocalProvider:
         handle = self._log_handles.pop(remote_id, None)
         if handle is not None and hasattr(handle, "close"):
             handle.close()
+
+    def _stop_sampler(self, remote_id: str) -> dict[str, float]:
+        sampler = self._samplers.pop(remote_id, None)
+        if sampler is not None:
+            try:
+                data = sampler.stop()
+            except Exception:
+                data = {}
+            self._telemetry[remote_id] = data
+            return dict(data)
+        return dict(self._telemetry.get(remote_id, {}))
 
     @staticmethod
     def _pid_alive(pid: int) -> bool:
