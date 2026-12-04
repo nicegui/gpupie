@@ -81,6 +81,21 @@ class GpupieMCPTools:
         result = SweepRunner(self.runtime.runner).run(parsed)
         return result.model_dump(mode="json")
 
+    def gpu_spend(
+        self,
+        provider: str | None = None,
+        pool: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> dict[str, Any]:
+        summary = self.runtime.ledger.summarize_spend(
+            provider=provider,
+            pool=pool,
+            since=since,
+            until=until,
+        )
+        return summary.model_dump(mode="json")
+
 
 def create_mcp_server(runtime: Runtime | None = None) -> tuple[FastMCP, GpupieMCPTools]:
     rt = runtime or build_runtime()
@@ -122,6 +137,15 @@ def create_mcp_server(runtime: Runtime | None = None) -> tuple[FastMCP, GpupieMC
     @server.tool()
     def gpu_sweep(sweep_spec: dict[str, Any]) -> dict[str, Any]:
         return tools.gpu_sweep(sweep_spec)
+
+    @server.tool()
+    def gpu_spend(
+        provider: str | None = None,
+        pool: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> dict[str, Any]:
+        return tools.gpu_spend(provider=provider, pool=pool, since=since, until=until)
 
     return server, tools
 

@@ -858,6 +858,38 @@ th {
     </div>
   </section>
 
+  <section class="panel" aria-label="Spend by Provider">
+    <div class="section-header">
+      <div>
+        <h2 class="section-title">Spend by Provider</h2>
+        <span id="spend-summary" class="section-meta mono"></span>
+      </div>
+      <div id="spend-window-tabs" class="filter-tabs">
+        <button class="filter-tab active" data-window="all" type="button">All</button>
+        <button class="filter-tab" data-window="30d" type="button">30d</button>
+        <button class="filter-tab" data-window="7d" type="button">7d</button>
+        <button class="filter-tab" data-window="today" type="button">Today</button>
+      </div>
+    </div>
+    <div class="jobs-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Provider</th>
+            <th>Est USD</th>
+            <th>Actual USD</th>
+            <th>Native Units</th>
+            <th>Source</th>
+            <th>Jobs</th>
+          </tr>
+        </thead>
+        <tbody id="spend-tbody">
+          <tr><td colspan="6" class="empty-state">Loading spend summary...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="panel" aria-label="Route Explainer and Quick Dispatch">
     <div class="section-header">
       <h2 class="section-title">Route Explainer &amp; Quick Dispatch</h2>
@@ -1016,6 +1048,8 @@ th {
 <script>
 const state = {
   overview: null,
+  spend: null,
+  spendWindow: "all",
   selectedJobId: null,
   selectedJobDetail: null,
   selectedSweepId: null,
@@ -1716,11 +1750,93 @@ function scheduleNextPoll() {
   }
 }
 
+function formatNativeUnits(meteredByUnit) {
+  const entries = Object.entries(meteredByUnit || {}).sort(([a], [b]) => a.localeCompare(b));
+  if (!entries.length) return "—";
+  return entries.map(([unit, val]) => `${fmtNum(val, 3)} ${unit}`).join(", ");
+}
+
+function billingSourcePillClass(source) {
+  if (source === "actual_api") return "pill-ok";
+  if (source === "mixed") return "pill-info";
+  if (source === "estimated_local") return "pill-warn";
+  return "";
+}
+
+function renderSpendTable(spend) {
+  const tbody = document.getElementById("spend-tbody");
+  const summaryEl = document.getElementById("spend-summary");
+  if (!spend) {
+    summaryEl.textContent = "";
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">Spend data unavailable.</td></tr>';
+    return;
+  }
+
+  const estText = `$${fmtNum(spend.est_usd, 4)}`;
+  const actualText = spend.actual_usd !== null && spend.actual_usd !== undefined ? `$${fmtNum(spend.actual_usd, 4)}` : "—";
+  summaryEl.textContent = `Est ${estText} | Actual ${actualText} | Source: ${spend.billing_source || "none"} | ${spend.jobs_count || 0} jobs`;
+
+  const providers = spend.providers || {};
+  const names = Object.keys(providers).sort();
+  if (!names.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No providers recorded.</td></tr>';
+    return;
+  }
+
+  const rowsHtml = names.map((name) => {
+    const item = providers[name];
+    const pEst = `$${fmtNum(item.est_usd, 4)}`;
+    const pActual = item.actual_usd !== null && item.actual_usd !== undefined ? `$${fmtNum(item.actual_usd, 4)}` : "—";
+    const src = item.billing_source || "none";
+    return `
+      <tr>
+        <td class="mono">${esc(name)}</td>
+        <td class="mono">${esc(pEst)}</td>
+        <td class="mono">${esc(pActual)}</td>
+        <td class="mono">${esc(formatNativeUnits(item.metered_by_unit))}</td>
+        <td><span class="pill mono ${billingSourcePillClass(src)}">${esc(src)}</span></td>
+        <td class="mono">${esc(item.jobs_count ?? 0)}</td>
+      </tr>
+    `;
+  }).join("");
+
+  const totalSrc = spend.billing_source || "none";
+  const totalHtml = `
+    <tr>
+      <td class="mono"><strong>TOTAL</strong></td>
+      <td class="mono"><strong>${esc(estText)}</strong></td>
+      <td class="mono"><strong>${esc(actualText)}</strong></td>
+      <td class="mono"><strong>${esc(formatNativeUnits(spend.metered_by_unit))}</strong></td>
+      <td><span class="pill mono ${billingSourcePillClass(totalSrc)}">${esc(totalSrc)}</span></td>
+      <td class="mono"><strong>${esc(spend.jobs_count ?? 0)}</strong></td>
+    </tr>
+  `;
+  tbody.innerHTML = rowsHtml + totalHtml;
+}
+
+async function refreshSpend() {
+  const query = state.spendWindow && state.spendWindow !== "all"
+    ? `?since=${encodeURIComponent(state.spendWindow)}`
+    : "";
+  const spend = await apiJson(`/api/spend${query}`);
+  state.spend = spend;
+  renderSpendTable(spend);
+}
+
 async function refreshAll() {
   try {
-    const overview = await apiJson("/api/overview");
+    const [overview, spend] = await Promise.all([
+      apiJson("/api/overview"),
+      apiJson(
+        state.spendWindow && state.spendWindow !== "all"
+          ? `/api/spend?since=${encodeURIComponent(state.spendWindow)}`
+          : "/api/spend"
+      ),
+    ]);
     state.overview = overview;
+    state.spend = spend;
     renderPools(overview.quota || {});
+    renderSpendTable(spend);
     renderJobsTable(overview.jobs || []);
     renderSweepsTable(overview.sweeps || []);
     const stamp = new Date().toLocaleTimeString();
@@ -1765,8 +1881,20 @@ document.getElementById("filter-tabs").addEventListener("click", (event) => {
   const btn = event.target.closest(".filter-tab");
   if (!btn) return;
   state.filter = btn.getAttribute("data-filter") || "all";
-  document.querySelectorAll(".filter-tab").forEach((el) => el.classList.toggle("active", el === btn));
+  document.querySelectorAll("#filter-tabs .filter-tab").forEach((el) => el.classList.toggle("active", el === btn));
   if (state.overview) renderJobsTable(state.overview.jobs || []);
+});
+
+document.getElementById("spend-window-tabs").addEventListener("click", async (event) => {
+  const btn = event.target.closest(".filter-tab");
+  if (!btn) return;
+  state.spendWindow = btn.getAttribute("data-window") || "all";
+  document.querySelectorAll("#spend-window-tabs .filter-tab").forEach((el) => el.classList.toggle("active", el === btn));
+  try {
+    await refreshSpend();
+  } catch (err) {
+    showToast(`Spend refresh failed: ${err.message}`, "danger");
+  }
 });
 
 document.getElementById("job-search").addEventListener("input", (event) => {

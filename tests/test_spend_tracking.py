@@ -428,3 +428,150 @@ def test_modal_billing_parser_and_reconcile_fallback(monkeypatch: pytest.MonkeyP
         enable_billing_api=False,
     )
     assert provider_disabled.reconcile_usage() == []
+
+
+def test_cli_spend_json_table_and_invalid_window(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+    from gpupie.cli import main as cli_main
+
+    db_path = tmp_path / "cli_spend.db"
+    pools_yaml = Path(__file__).resolve().parents[1] / "pools.example.yaml"
+    ledger = Ledger(db_path=db_path)
+    ledger.load_pools_yaml(pools_yaml)
+    ledger.record_usage(
+        UsageEvent(
+            pool="modal-free",
+            provider="modal",
+            sku="modal-l4",
+            job_id="job-cli-1",
+            attempt=1,
+            units=1.25,
+            unit="usd",
+            source="metered",
+        )
+    )
+    ledger.record_usage(
+        UsageEvent(
+            pool="modal-free",
+            provider="modal",
+            sku="modal-billing",
+            job_id=None,
+            units=2.7372,
+            unit="usd",
+            source="reconciled",
+            extra={"billing_source": "modal_billing_api", "period": "this month"},
+        )
+    )
+
+    rc = cli_main(["--db", str(db_path), "spend", "--provider", "modal"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["provider_filter"] == "modal"
+    assert payload["est_usd"] == pytest.approx(1.25)
+    assert payload["actual_usd"] == pytest.approx(2.7372)
+    assert payload["billing_source"] == "actual_api"
+
+    rc_table = cli_main(["--db", str(db_path), "spend", "--table"])
+    assert rc_table == 0
+    table_out = capsys.readouterr().out
+    assert "provider" in table_out
+    assert "modal" in table_out
+    assert "$1.2500" in table_out
+    assert "$2.7372" in table_out
+    assert "TOTAL" in table_out
+
+    rc_bad = cli_main(["--db", str(db_path), "spend", "--since", "bogus-window"])
+    assert rc_bad == 2
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert "error" in bad_payload
+
+
+def test_mcp_gpu_spend_tool(tmp_path: Path) -> None:
+    from gpupie.mcp_server import create_mcp_server
+    from gpupie.runtime import build_runtime
+
+    pools_yaml = Path(__file__).resolve().parents[1] / "pools.example.yaml"
+    rt = build_runtime(
+        db_path=tmp_path / "mcp_spend.db",
+        pools_yaml=pools_yaml,
+        runs_root=tmp_path / "runs",
+        outputs_root=tmp_path / "outputs",
+    )
+    rt.ledger.record_usage(
+        UsageEvent(
+            pool="colab-cu",
+            provider="colab",
+            sku="colab-a100",
+            job_id="job-mcp-1",
+            attempt=1,
+            units=20.0,
+            unit="cu",
+            source="metered",
+        )
+    )
+    server, tools = create_mcp_server(rt)
+    assert server is not None
+
+    spend = tools.gpu_spend(provider="colab", since="7d")
+    assert spend["provider_filter"] == "colab"
+    assert spend["est_usd"] == pytest.approx(2.0)
+    assert spend["actual_usd"] is None
+    assert spend["billing_source"] == "estimated_local"
+    assert spend["metered_by_unit"] == {"cu": 20.0}
+
+
+def test_web_api_spend_and_dashboard_panel(tmp_path: Path) -> None:
+    import json
+    import threading
+    from urllib.error import HTTPError
+    from urllib.request import urlopen
+
+    from gpupie.runtime import build_runtime
+    from gpupie.web import create_server
+
+    pools_yaml = Path(__file__).resolve().parents[1] / "pools.example.yaml"
+    rt = build_runtime(
+        db_path=tmp_path / "web_spend.db",
+        pools_yaml=pools_yaml,
+        runs_root=tmp_path / "runs",
+        outputs_root=tmp_path / "outputs",
+    )
+    rt.ledger.record_usage(
+        UsageEvent(
+            pool="modal-free",
+            provider="modal",
+            sku="modal-l4",
+            job_id="job-web-1",
+            attempt=1,
+            units=0.85,
+            unit="usd",
+            source="metered",
+        )
+    )
+
+    server = create_server(rt, host="127.0.0.1", port=0, enable_scheduler=False)
+    host, port = server.server_address[:2]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        base = f"http://{host}:{port}"
+        with urlopen(f"{base}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        assert "/api/spend" in html
+        assert "Spend by Provider" in html
+
+        with urlopen(f"{base}/api/spend?since=7d&provider=modal", timeout=5) as resp:
+            assert resp.status == 200
+            data = json.loads(resp.read().decode("utf-8"))
+        assert data["provider_filter"] == "modal"
+        assert data["est_usd"] == pytest.approx(0.85)
+        assert data["actual_usd"] is None
+        assert data["billing_source"] == "estimated_local"
+
+        with pytest.raises(HTTPError) as exc_info:
+            urlopen(f"{base}/api/spend?since=invalid-window", timeout=5)
+        assert exc_info.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

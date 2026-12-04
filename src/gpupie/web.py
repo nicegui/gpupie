@@ -6,7 +6,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from pydantic import ValidationError
 
@@ -258,7 +258,8 @@ class GpupieRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
         try:
             if path in ("/", "/index.html"):
                 html = _DASHBOARD_PATH.read_bytes()
@@ -267,6 +268,25 @@ class GpupieRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/overview":
                 self._send_json(HTTPStatus.OK, build_overview_payload(self.server.runtime))
+                return
+
+            if path == "/api/spend":
+                qs = parse_qs(parsed_url.query)
+                provider_arg = (qs.get("provider") or [None])[0]
+                pool_arg = (qs.get("pool") or [None])[0]
+                since_arg = (qs.get("since") or [None])[0]
+                until_arg = (qs.get("until") or [None])[0]
+                try:
+                    summary = self.server.runtime.ledger.summarize_spend(
+                        provider=provider_arg,
+                        pool=pool_arg,
+                        since=since_arg,
+                        until=until_arg,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, summary.model_dump(mode="json"))
                 return
 
             if path == "/api/sweeps":

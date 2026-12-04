@@ -237,6 +237,59 @@ def _follow_job_logs(rt: Runtime, job_id: str, tail: int, interval: float) -> No
         pass
 
 
+def _format_native_units(metered_by_unit: dict[str, Any]) -> str:
+    if not metered_by_unit:
+        return "-"
+    parts = [f"{float(val):.3f} {unit}" for unit, val in sorted(metered_by_unit.items())]
+    return ", ".join(parts)
+
+
+def _format_spend_table(summary: dict[str, Any]) -> str:
+    headers = ("provider", "est_usd", "actual_usd", "native_units", "source", "jobs", "events")
+    providers = summary.get("providers") or {}
+    rows: list[tuple[str, ...]] = []
+    for name in sorted(providers):
+        item = providers[name]
+        est_usd = f"${float(item.get('est_usd', 0.0)):.4f}"
+        actual_raw = item.get("actual_usd")
+        actual_usd = f"${float(actual_raw):.4f}" if actual_raw is not None else "-"
+        rows.append(
+            (
+                str(name),
+                est_usd,
+                actual_usd,
+                _format_native_units(item.get("metered_by_unit") or {}),
+                str(item.get("billing_source") or "none"),
+                str(item.get("jobs_count", 0)),
+                str(item.get("events_count", 0)),
+            )
+        )
+
+    total_actual_raw = summary.get("actual_usd")
+    total_row = (
+        "TOTAL",
+        f"${float(summary.get('est_usd', 0.0)):.4f}",
+        f"${float(total_actual_raw):.4f}" if total_actual_raw is not None else "-",
+        _format_native_units(summary.get("metered_by_unit") or {}),
+        str(summary.get("billing_source") or "none"),
+        str(summary.get("jobs_count", 0)),
+        str(summary.get("events_count", 0)),
+    )
+
+    all_rows = [*rows, total_row]
+    widths = [len(h) for h in headers]
+    for row in all_rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], len(cell))
+
+    def _fmt_row(values: tuple[str, ...]) -> str:
+        return "  ".join(val.ljust(widths[i]) for i, val in enumerate(values))
+
+    sep = "  ".join("-" * w for w in widths)
+    lines = [_fmt_row(headers), sep, *(_fmt_row(r) for r in rows), sep, _fmt_row(total_row)]
+    return "\n".join(lines)
+
+
 def _format_sweep_list_table(sweeps: list[dict[str, Any]]) -> str:
     headers = ("sweep_id", "name", "status", "progress", "failed", "updated_at")
     rows: list[tuple[str, ...]] = [
@@ -292,6 +345,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("quota")
     sub.add_parser("reap")
+
+    p_spend = sub.add_parser("spend")
+    p_spend.add_argument("--provider", type=str, default=None)
+    p_spend.add_argument("--pool", type=str, default=None)
+    p_spend.add_argument("--since", type=str, default=None)
+    p_spend.add_argument("--until", type=str, default=None)
+    p_spend.add_argument("--table", action="store_true")
 
     p_explain = sub.add_parser("explain")
     _add_spec_flags(p_explain)
@@ -385,6 +445,23 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "quota":
         _print_json(tools.gpu_quota())
+        return 0
+
+    if args.command == "spend":
+        try:
+            payload = tools.gpu_spend(
+                provider=args.provider,
+                pool=args.pool,
+                since=args.since,
+                until=args.until,
+            )
+        except ValueError as exc:
+            _print_json({"error": str(exc)})
+            return 2
+        if args.table:
+            print(_format_spend_table(payload))
+        else:
+            _print_json(payload)
         return 0
 
     if args.command == "reap":
