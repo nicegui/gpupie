@@ -8,6 +8,7 @@ from gpupie.ledger import Ledger
 from gpupie.models import Pool, Provider
 from gpupie.providers import (
     ColabProvider,
+    GcpVmProvider,
     HFJobsProvider,
     KaggleProvider,
     LocalProvider,
@@ -80,6 +81,7 @@ def build_runtime(
             ColabProvider(rclone_config_path=effective_rclone, **_slot_kwargs("colab")),
             KaggleProvider(**_slot_kwargs("kaggle")),
             HFJobsProvider(**_slot_kwargs("hf_jobs")),
+            GcpVmProvider(rclone_config_path=effective_rclone, **_slot_kwargs("gcp_vm")),
         ]
     )
     router = Router(providers=active_providers, ledger=ledger)

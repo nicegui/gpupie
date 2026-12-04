@@ -456,5 +456,11 @@ def test_t4_prefers_kaggle_free_pool_and_l4_overflows_to_hf_cash_when_free_exhau
     )
     l4_plan = rt.router.explain(l4_overflow_spec)
     assert l4_plan.selected is not None
-    assert l4_plan.selected.provider == "hf_jobs"
-    assert l4_plan.selected.sku == "hf-l4"
+    assert l4_plan.selected.provider == "gcp_vm"
+    assert l4_plan.selected.sku == "gcp-l4"
+
+    rt.ledger.mark_pool_exhausted("gcp-cash", future_exhaust)
+    l4_hf_plan = rt.router.explain(l4_overflow_spec)
+    assert l4_hf_plan.selected is not None
+    assert l4_hf_plan.selected.provider == "hf_jobs"
+    assert l4_hf_plan.selected.sku == "hf-l4"

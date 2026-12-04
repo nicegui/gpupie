@@ -55,9 +55,21 @@ pools:
     shadow_k: 2.0
     min_reserved_vram_gb: 0
 
+  - name: gcp-cash
+    provider: gcp_vm
+    unit: usd
+    granted: 100.0
+    safety_cap_ratio: 0.9
+    cash_equiv_rate: 1.0
+    is_cash: true
+    est_demand_per_day: 1.0
+    shadow_k: 2.0
+    min_reserved_vram_gb: 0
+
 slots:
   local: 2
   modal: 4
   colab: 1
   kaggle: 2
   hf_jobs: 4
+  gcp_vm: 1
