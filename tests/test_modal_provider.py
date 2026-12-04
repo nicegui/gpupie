@@ -717,13 +717,15 @@ def test_modal_cache_volume_and_env_forwarding(
     assert sdk_provider.poll(h1).state == AttemptState.SUCCEEDED
     assert captured_volumes == [("gpupie-cache", True)]
     assert captured_fn_kwargs[0]["volumes"] == {"/cache": "vol:gpupie-cache"}
-    assert captured_spawn_args[0][-3:] == (
+    assert captured_spawn_args[0][-4:] == (
         MODAL_MAX_OUTPUT_FILE_BYTES,
         MODAL_MAX_TOTAL_OUTPUT_BYTES,
         MODAL_LOG_TAIL_CHARS,
+        "gpupie-cache",
     )
 
     captured_fn_kwargs.clear()
+    captured_spawn_args.clear()
     monkeypatch.setitem(sys.modules, "modal", _make_fake_modal(with_volume=False))
     sdk_provider_novol = ModalProvider(
         backend=SdkModalBackend(cache_volume_name="gpupie-cache"),
@@ -743,6 +745,7 @@ def test_modal_cache_volume_and_env_forwarding(
         time.sleep(0.02)
     assert sdk_provider_novol.poll(h2).state == AttemptState.SUCCEEDED
     assert "volumes" not in captured_fn_kwargs[0]
+    assert captured_spawn_args[0][-1] is None
 
 
 def test_modal_container_entry_standalone_honors_limits(tmp_path: Path) -> None:
@@ -782,3 +785,232 @@ def test_modal_container_entry_standalone_honors_limits(tmp_path: Path) -> None:
     assert "three_mb.bin" in payload["files"]
     assert len(payload["files"]["three_mb.bin"]) == 3 * 1024 * 1024
     assert len(payload["log_tail"]) >= 12000
+
+
+def test_modal_container_entry_commits_cache_volume_when_remote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "ok.py").write_text("print('ok')\n", encoding="utf-8")
+    (code_dir / "fail.py").write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+    bundle = pack_code_bundle(code_dir)
+
+    committed: list[str] = []
+    raise_on_commit = False
+
+    class _FakeVolHandle:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def commit(self) -> None:
+            if raise_on_commit:
+                raise RuntimeError("transient commit error")
+            committed.append(self.name)
+
+    class _FakeVolume:
+        @classmethod
+        def from_name(cls, name: str) -> _FakeVolHandle:
+            return _FakeVolHandle(name)
+
+    remote_modal = types.SimpleNamespace(is_local=lambda: False, Volume=_FakeVolume)
+    monkeypatch.setitem(sys.modules, "modal", remote_modal)
+
+    standalone_entry = types.FunctionType(
+        modal_container_entry.__code__,
+        {"__builtins__": __builtins__},
+        name="gpupie_modal_entry",
+        argdefs=modal_container_entry.__defaults__,
+    )
+
+    payload_ok = standalone_entry(
+        bundle,
+        [sys.executable, "ok.py"],
+        {"MAGPIE_JOB_ID": "job-commit-ok", "MAGPIE_ATTEMPT": "1"},
+        {},
+        30.0,
+        None,
+        str(tmp_path / "work_ok"),
+        (),
+        MODAL_MAX_OUTPUT_FILE_BYTES,
+        MODAL_MAX_TOTAL_OUTPUT_BYTES,
+        MODAL_LOG_TAIL_CHARS,
+        "qstrategy-feature-cache",
+    )
+    assert payload_ok["exec_status"] == "OK"
+    assert committed == ["qstrategy-feature-cache"]
+
+    payload_fail = standalone_entry(
+        bundle,
+        [sys.executable, "fail.py"],
+        {"MAGPIE_JOB_ID": "job-commit-fail", "MAGPIE_ATTEMPT": "1"},
+        {},
+        30.0,
+        None,
+        str(tmp_path / "work_fail"),
+        (),
+        MODAL_MAX_OUTPUT_FILE_BYTES,
+        MODAL_MAX_TOTAL_OUTPUT_BYTES,
+        MODAL_LOG_TAIL_CHARS,
+        "qstrategy-feature-cache",
+    )
+    assert payload_fail["exec_status"] == "FAILED"
+    assert committed == ["qstrategy-feature-cache", "qstrategy-feature-cache"]
+
+    raise_on_commit = True
+    payload_err = standalone_entry(
+        bundle,
+        [sys.executable, "ok.py"],
+        {"MAGPIE_JOB_ID": "job-commit-err", "MAGPIE_ATTEMPT": "1"},
+        {},
+        30.0,
+        None,
+        str(tmp_path / "work_err"),
+        (),
+        MODAL_MAX_OUTPUT_FILE_BYTES,
+        MODAL_MAX_TOTAL_OUTPUT_BYTES,
+        MODAL_LOG_TAIL_CHARS,
+        "qstrategy-feature-cache",
+    )
+    assert payload_err["exec_status"] == "OK"
+    raise_on_commit = False
+
+    committed.clear()
+    local_modal = types.SimpleNamespace(is_local=lambda: True, Volume=_FakeVolume)
+    monkeypatch.setitem(sys.modules, "modal", local_modal)
+    payload_local = standalone_entry(
+        bundle,
+        [sys.executable, "ok.py"],
+        {"MAGPIE_JOB_ID": "job-commit-local", "MAGPIE_ATTEMPT": "1"},
+        {},
+        30.0,
+        None,
+        str(tmp_path / "work_local"),
+        (),
+        MODAL_MAX_OUTPUT_FILE_BYTES,
+        MODAL_MAX_TOTAL_OUTPUT_BYTES,
+        MODAL_LOG_TAIL_CHARS,
+        "qstrategy-feature-cache",
+    )
+    assert payload_local["exec_status"] == "OK"
+    assert committed == []
+
+
+def test_modal_cpu_8_quote_and_sdk_allocation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    import types
+
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    state = QuotaState(pools={"modal-free": _modal_pool()})
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "run.py").write_text("print('ok')\n", encoding="utf-8")
+
+    captured_fn_kwargs: list[dict[str, Any]] = []
+
+    class _FakeImage:
+        @classmethod
+        def debian_slim(cls, python_version: str) -> _FakeImage:
+            return cls()
+
+        def apt_install(self, *pkgs: str) -> _FakeImage:
+            return self
+
+        def pip_install(self, *pkgs: str) -> _FakeImage:
+            return self
+
+    class _FakeCall:
+        def get(self) -> dict[str, Any]:
+            return {"exec_status": "OK", "returncode": 0, "log_tail": "done", "files": {}, "elapsed_sec": 1.0}
+
+        def cancel(self) -> None:
+            pass
+
+    class _FakeRemoteFn:
+        def spawn(self, *args: Any) -> _FakeCall:
+            return _FakeCall()
+
+    class _FakeRunCtx:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    class _FakeApp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def function(self, **kwargs: Any) -> Any:
+            captured_fn_kwargs.append(kwargs)
+            return lambda fn: _FakeRemoteFn()
+
+        def run(self, client: Any = None) -> _FakeRunCtx:
+            return _FakeRunCtx()
+
+    class _FakeClient:
+        @classmethod
+        def from_credentials(cls, token_id: str, token_secret: str) -> _FakeClient:
+            return cls()
+
+    class _FakeVolume:
+        @classmethod
+        def from_name(cls, name: str, create_if_missing: bool = False) -> str:
+            return f"vol:{name}"
+
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-secret")
+    monkeypatch.setitem(
+        sys.modules,
+        "modal",
+        types.SimpleNamespace(App=_FakeApp, Image=_FakeImage, Client=_FakeClient, Volume=_FakeVolume),
+    )
+
+    provider = ModalProvider(
+        backend=SdkModalBackend(cache_volume_name="qstrategy-feature-cache"),
+        cache_volume_name="qstrategy-feature-cache",
+    )
+
+    cpu_spec = JobSpec(
+        job_id="job-cpu8-only",
+        entry=[sys.executable, "run.py"],
+        code=CodeRef(uri=str(code_dir)),
+        resources=ResourceReq(gpu="none", min_vram_gb=0, cpu=8, mem_gb=16),
+        max_minutes=60,
+    )
+    q_cpu = provider.quote(cpu_spec, state, now=now)
+    assert isinstance(q_cpu, Quote)
+    assert q_cpu.sku == "modal-cpu"
+    assert q_cpu.extra["hourly_rate_usd"] == pytest.approx(
+        compute_pessimistic_rate_usd_per_hour("modal-cpu", cpu_cores=8.0, mem_gb=16.0)
+    )
+
+    l4_spec = JobSpec(
+        job_id="job-cpu8-l4",
+        entry=[sys.executable, "run.py"],
+        code=CodeRef(uri=str(code_dir)),
+        resources=ResourceReq(gpu="l4", min_vram_gb=24, cpu=8, mem_gb=16),
+        max_minutes=60,
+    )
+    q_l4 = provider.quote(l4_spec, state, now=now)
+    assert isinstance(q_l4, Quote)
+    assert q_l4.sku == "modal-l4"
+    assert q_l4.extra["hourly_rate_usd"] == pytest.approx(
+        compute_pessimistic_rate_usd_per_hour("modal-l4", cpu_cores=8.0, mem_gb=16.0)
+    )
+
+    handle = provider.launch(l4_spec)
+    assert handle.extra["cpu_cores"] == pytest.approx(8.0)
+    for _ in range(50):
+        if provider.poll(handle).state == AttemptState.SUCCEEDED:
+            break
+        time.sleep(0.02)
+    assert provider.poll(handle).state == AttemptState.SUCCEEDED
+    assert captured_fn_kwargs[0]["cpu"] == pytest.approx(8.0)
+    assert captured_fn_kwargs[0]["gpu"] == "L4"

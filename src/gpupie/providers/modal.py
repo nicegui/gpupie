@@ -589,6 +589,7 @@ def modal_container_entry(
     max_output_file_bytes: int = MODAL_MAX_OUTPUT_FILE_BYTES,
     max_total_output_bytes: int = MODAL_MAX_TOTAL_OUTPUT_BYTES,
     log_tail_chars: int = MODAL_LOG_TAIL_CHARS,
+    cache_volume_name: str | None = None,
 ) -> dict[str, Any]:
     import io as _io
     import math as _math
@@ -790,6 +791,18 @@ def modal_container_entry(
                 _os.remove(conf_path)
             except FileNotFoundError:
                 pass
+        if cache_volume_name:
+            try:
+                import modal as _modal
+
+                if not getattr(_modal, "is_local", lambda: True)():
+                    _vol_cls = getattr(_modal, "Volume", None)
+                    if _vol_cls is not None and hasattr(_vol_cls, "from_name"):
+                        _vol = _vol_cls.from_name(cache_volume_name)
+                        if hasattr(_vol, "commit"):
+                            _vol.commit()
+            except Exception:
+                pass
 
     elapsed_sec = round(max(0.0, _time.monotonic() - t0), 3)
     payload: dict[str, Any] = {
@@ -920,6 +933,7 @@ class SdkModalBackend:
                 )
                 mount_path = (request.cache_mount_path or self.cache_mount_path).rstrip("/") or MODAL_DEFAULT_CACHE_MOUNT_PATH
                 launch_env = dict(request.env)
+                mounted_volume_name: str | None = None
                 if volume_name:
                     for k, v in _cache_env_vars(mount_path).items():
                         launch_env.setdefault(k, v)
@@ -927,6 +941,7 @@ class SdkModalBackend:
                     if volume_cls is not None and hasattr(volume_cls, "from_name"):
                         vol = volume_cls.from_name(volume_name, create_if_missing=True)
                         fn_kwargs["volumes"] = {mount_path: vol}
+                        mounted_volume_name = volume_name
 
                 standalone_entry = types.FunctionType(
                     modal_container_entry.__code__,
@@ -954,6 +969,7 @@ class SdkModalBackend:
                         MODAL_MAX_OUTPUT_FILE_BYTES,
                         MODAL_MAX_TOTAL_OUTPUT_BYTES,
                         MODAL_LOG_TAIL_CHARS,
+                        mounted_volume_name,
                     )
                     with self._lock:
                         run_state.call_obj = call
