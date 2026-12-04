@@ -58,6 +58,7 @@ class Ledger:
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = resolve_db_path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.slot_overrides: dict[str, int] = {}
         self._init_schema()
 
     @contextmanager
@@ -246,6 +247,13 @@ class Ledger:
 
     def load_pools_yaml(self, yaml_path: str | Path, preserve_usage: bool = True) -> list[Pool]:
         raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8")) or {}
+        if isinstance(raw, dict) and isinstance(raw.get("slots"), dict):
+            parsed_slots: dict[str, int] = {}
+            for provider_name, limit_val in raw["slots"].items():
+                if limit_val is None or isinstance(limit_val, bool):
+                    continue
+                parsed_slots[str(provider_name)] = int(limit_val)
+            self.slot_overrides = parsed_slots
         items = raw.get("pools", []) if isinstance(raw, dict) else raw
         loaded: list[Pool] = []
         for item in items:
@@ -375,21 +383,52 @@ class Ledger:
         handle_id: str,
         limit: int,
     ) -> bool:
-        with self._connection() as conn:
-            count_row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM active_slots WHERE provider = ?",
-                (provider,),
-            ).fetchone()
-            if count_row["cnt"] >= limit:
-                return False
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO active_slots (provider, job_id, attempt, handle_id, acquired_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (provider, job_id, attempt, handle_id, _dt_to_iso(utc_now())),
-            )
-            return True
+        if limit <= 0:
+            return False
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=30000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = conn.execute(
+                    "SELECT 1 FROM active_slots WHERE provider = ? AND job_id = ? AND attempt = ?",
+                    (provider, job_id, attempt),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute(
+                        """
+                        UPDATE active_slots
+                        SET handle_id = ?, acquired_at = ?
+                        WHERE provider = ? AND job_id = ? AND attempt = ?
+                        """,
+                        (handle_id, _dt_to_iso(utc_now()), provider, job_id, attempt),
+                    )
+                    conn.execute("COMMIT;")
+                    return True
+                count_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM active_slots WHERE provider = ?",
+                    (provider,),
+                ).fetchone()
+                if count_row["cnt"] >= limit:
+                    conn.execute("ROLLBACK;")
+                    return False
+                conn.execute(
+                    """
+                    INSERT INTO active_slots (provider, job_id, attempt, handle_id, acquired_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (provider, job_id, attempt, handle_id, _dt_to_iso(utc_now())),
+                )
+                conn.execute("COMMIT;")
+                return True
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+        finally:
+            conn.close()
 
     def release_slot(self, provider: str, job_id: str, attempt: int) -> None:
         with self._connection() as conn:

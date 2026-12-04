@@ -16,6 +16,8 @@ from gpupie.models import (
     Handle,
     JobSpec,
     JobState,
+    Lease,
+    Provider,
     RoutingPlan,
     RunResult,
     UsageEvent,
@@ -34,6 +36,7 @@ class JobRunner:
         outputs_root: str | Path | None = None,
         poll_interval_sec: float = 0.05,
         max_attempts: int = 8,
+        default_lease_ttl_sec: int = 1800,
     ) -> None:
         self.router = router
         self.ledger = ledger
@@ -41,10 +44,135 @@ class JobRunner:
         self.outputs_root.mkdir(parents=True, exist_ok=True)
         self.poll_interval_sec = poll_interval_sec
         self.max_attempts = max_attempts
+        self.default_lease_ttl_sec = default_lease_ttl_sec
         self._lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_handles: dict[str, tuple[str, Handle]] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._warm_leases: dict[tuple[str, str], list[Lease]] = {}
+
+    def warm_leases(self, now: datetime | None = None) -> list[Lease]:
+        ts = now or utc_now()
+        result: list[Lease] = []
+        with self._lock:
+            for key in list(self._warm_leases.keys()):
+                live = [lease for lease in self._warm_leases[key] if lease.expires_at > ts]
+                if live:
+                    self._warm_leases[key] = live
+                    result.extend(live)
+                else:
+                    self._warm_leases.pop(key, None)
+        return result
+
+    def _borrow_lease(
+        self,
+        provider_name: str,
+        sku_name: str,
+        env_hash: str,
+        now: datetime,
+    ) -> Lease | None:
+        key = (provider_name, sku_name)
+        with self._lock:
+            bucket = self._warm_leases.get(key)
+            if not bucket:
+                return None
+            live = [lease for lease in bucket if lease.expires_at > now]
+            selected: Lease | None = None
+            remaining: list[Lease] = []
+            for lease in live:
+                if selected is None and (
+                    not lease.env_hash or not env_hash or lease.env_hash == env_hash
+                ):
+                    selected = lease
+                else:
+                    remaining.append(lease)
+            if remaining:
+                self._warm_leases[key] = remaining
+            else:
+                self._warm_leases.pop(key, None)
+            return selected
+
+    def _return_lease(self, provider: Provider, lease: Lease, now: datetime) -> None:
+        if lease.expires_at <= now:
+            return
+        key = (lease.provider, lease.sku)
+        with self._lock:
+            bucket = [
+                item
+                for item in self._warm_leases.get(key, [])
+                if item.expires_at > now and item.lease_id != lease.lease_id
+            ]
+            bucket.append(lease)
+            self._warm_leases[key] = bucket
+        register_fn = getattr(provider, "register_lease", None)
+        if callable(register_fn):
+            try:
+                register_fn(lease)
+            except Exception:
+                pass
+
+    def _discard_lease(self, provider: Provider, lease: Lease | None, handle: Handle | None = None) -> None:
+        release_fn = getattr(provider, "release_lease", None)
+        if not callable(release_fn):
+            return
+        candidates: list[str] = []
+        if lease is not None:
+            candidates.append(lease.lease_id)
+            rt_name = str(lease.extra.get("runtime_name") or "").strip()
+            if rt_name and rt_name not in candidates:
+                candidates.append(rt_name)
+        if handle is not None:
+            h_rt = str(handle.extra.get("runtime_name") or "").strip()
+            if h_rt and h_rt not in candidates:
+                candidates.append(h_rt)
+            h_lid = str(handle.extra.get("lease_id") or "").strip()
+            if h_lid and h_lid not in candidates:
+                candidates.append(h_lid)
+        for identifier in candidates:
+            try:
+                release_fn(identifier)
+            except Exception:
+                pass
+
+    def _extract_reusable_lease(
+        self,
+        provider: Provider,
+        handle: Handle,
+        spec: JobSpec,
+        now: datetime,
+    ) -> Lease | None:
+        if handle.extra.get("lease_reusable") is False:
+            return None
+
+        raw_lease = handle.extra.get("lease")
+        if isinstance(raw_lease, Lease):
+            return raw_lease if raw_lease.expires_at > now else None
+        if isinstance(raw_lease, dict):
+            parsed = Lease.model_validate(raw_lease)
+            return parsed if parsed.expires_at > now else None
+
+        build_fn = getattr(provider, "build_lease", None)
+        if callable(build_fn):
+            built = build_fn(handle, spec)
+            if isinstance(built, Lease) and built.expires_at > now:
+                return built
+            return None
+
+        runtime_name = str(handle.extra.get("runtime_name") or "").strip()
+        if runtime_name:
+            session_name = str(handle.extra.get("session_name") or "").strip()
+            extra: dict[str, Any] = {"runtime_name": runtime_name}
+            if session_name:
+                extra["session_name"] = session_name
+            return Lease(
+                lease_id=str(handle.extra.get("lease_id") or runtime_name),
+                provider=handle.provider,
+                sku=handle.sku,
+                env_hash=spec.env.env_hash,
+                expires_at=now + timedelta(seconds=self.default_lease_ttl_sec),
+                extra=extra,
+            )
+        return None
 
     def submit_async(self, spec: JobSpec) -> tuple[str, RoutingPlan]:
         plan = self.router.explain(spec)
@@ -201,12 +329,13 @@ class JobRunner:
 
             caps = provider.capabilities()
             sku_spec = next((s for s in caps.skus if s.sku == quote.sku), None)
+            slot_limit = self.router.slot_limits().get(quote.provider, caps.max_slots)
             acquired = self.ledger.acquire_slot(
                 provider=quote.provider,
                 job_id=spec.job_id,
                 attempt=attempt_num,
                 handle_id=f"pending-{spec.job_id}-{attempt_num}",
-                limit=caps.max_slots,
+                limit=slot_limit,
             )
             if not acquired:
                 excluded_skus.add((quote.provider, quote.sku))
@@ -217,9 +346,22 @@ class JobRunner:
             )
             started_at = now or utc_now()
             handle: Handle | None = None
+            borrowed_lease = self._borrow_lease(
+                quote.provider,
+                quote.sku,
+                spec.env.env_hash,
+                started_at,
+            )
+            slot_released = False
+
+            def _release_slot_once() -> None:
+                nonlocal slot_released
+                if not slot_released:
+                    self.ledger.release_slot(quote.provider, spec.job_id, attempt_num)
+                    slot_released = True
 
             try:
-                handle = provider.launch(attempt_spec)
+                handle = provider.launch(attempt_spec, lease=borrowed_lease)
                 with self._lock:
                     self._active_handles[spec.job_id] = (quote.provider, handle)
 
@@ -227,6 +369,7 @@ class JobRunner:
                 while status.state in (AttemptState.PENDING, AttemptState.RUNNING):
                     if cancel_event.is_set():
                         provider.cancel(handle)
+                        self._discard_lease(provider, borrowed_lease, handle)
                         return self._finalize_cancelled(spec.job_id, attempts, metered, provider.logs(handle, tail=200))
                     time.sleep(self.poll_interval_sec)
                     status = provider.poll(handle)
@@ -259,6 +402,7 @@ class JobRunner:
                     and status.exit_code in (None, 0)
                     and not status.provider_signal
                 ):
+                    _release_slot_once()
                     dest_dir = Path(
                         spec.outputs_dest or (self.outputs_root / spec.job_id / f"attempt-{attempt_num}")
                     ).expanduser()
@@ -277,6 +421,11 @@ class JobRunner:
                         encoding="utf-8",
                     )
 
+                    finished_at = now or utc_now()
+                    reusable_lease = self._extract_reusable_lease(provider, handle, spec, finished_at)
+                    if reusable_lease is not None:
+                        self._return_lease(provider, reusable_lease, finished_at)
+
                     record = AttemptRecord(
                         job_id=spec.job_id,
                         attempt=attempt_num,
@@ -287,7 +436,7 @@ class JobRunner:
                         exit_code=0,
                         failure=None,
                         started_at=started_at,
-                        finished_at=now or utc_now(),
+                        finished_at=finished_at,
                         elapsed_sec=status.elapsed_sec,
                         cost_units=cost_units,
                         log_tail=log_tail,
@@ -308,6 +457,7 @@ class JobRunner:
                     self.ledger.update_job(spec.job_id, JobState.OK, result=result)
                     return result
 
+                self._discard_lease(provider, borrowed_lease, handle)
                 failure = classify_failure(status.exit_code, log_tail, status.provider_signal) or FailureClass.USER_ERROR
                 last_failure = failure
                 record = AttemptRecord(
@@ -346,6 +496,7 @@ class JobRunner:
                     continue
                 break
             except Exception as exc:
+                self._discard_lease(provider, borrowed_lease, handle)
                 signal = getattr(exc, "provider_signal", None) or str(exc)
                 failure = classify_failure(None, str(exc), provider_signal=signal) or FailureClass.INFRA_TRANSIENT
                 last_failure = failure
@@ -379,7 +530,7 @@ class JobRunner:
                 ):
                     break
             finally:
-                self.ledger.release_slot(quote.provider, spec.job_id, attempt_num)
+                _release_slot_once()
                 with self._lock:
                     self._active_handles.pop(spec.job_id, None)
 

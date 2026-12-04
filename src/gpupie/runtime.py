@@ -64,15 +64,22 @@ def build_runtime(
         else os.environ.get("GPUPIE_RCLONE_CONFIG") or os.environ.get("RCLONE_CONFIG")
     )
 
+    slot_overrides = ledger.slot_overrides
+
+    def _slot_kwargs(provider_name: str) -> dict[str, int]:
+        if provider_name in slot_overrides:
+            return {"max_slots": slot_overrides[provider_name]}
+        return {}
+
     active_providers = (
         providers
         if providers is not None
         else [
-            LocalProvider(runs_root=runs_root),
-            ModalProvider(rclone_config_path=effective_rclone),
-            ColabProvider(rclone_config_path=effective_rclone),
-            KaggleProvider(),
-            HFJobsProvider(),
+            LocalProvider(runs_root=runs_root, **_slot_kwargs("local")),
+            ModalProvider(rclone_config_path=effective_rclone, **_slot_kwargs("modal")),
+            ColabProvider(rclone_config_path=effective_rclone, **_slot_kwargs("colab")),
+            KaggleProvider(**_slot_kwargs("kaggle")),
+            HFJobsProvider(**_slot_kwargs("hf_jobs")),
         ]
     )
     router = Router(providers=active_providers, ledger=ledger)

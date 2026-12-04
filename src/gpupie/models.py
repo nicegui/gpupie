@@ -8,6 +8,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 StoreURI = str
+GpuType = Literal["none", "mps", "t4", "l4", "a10", "a10g", "l40s", "a100-40", "a100-80", "h100"]
 
 
 def utc_now() -> datetime:
@@ -27,6 +28,8 @@ class FailureClass(StrEnum):
 
 class RejectReason(StrEnum):
     VRAM = "VRAM"
+    INSUFFICIENT_CPU = "INSUFFICIENT_CPU"
+    INSUFFICIENT_MEM = "INSUFFICIENT_MEM"
     RUNTIME_LIMIT = "RUNTIME_LIMIT"
     TRUST = "TRUST"
     COOLDOWN = "COOLDOWN"
@@ -54,7 +57,7 @@ class JobState(StrEnum):
 
 
 class ResourceReq(BaseModel):
-    gpu: Literal["none", "t4", "l4", "a10", "l40s", "a100-40", "a100-80", "h100"] | None = None
+    gpu: GpuType | None = None
     min_vram_gb: int = 0
     cpu: int = 2
     mem_gb: int = 8
@@ -168,6 +171,8 @@ class SkuSpec(BaseModel):
     gpu: str = "none"
     vram_gb: int = 0
     gpus: int = 1
+    cpu_cores: float = 0.0
+    mem_gb: float = 0.0
     max_runtime_minutes: int = 1440
     units_per_hour: float = 0.0
     setup_sec: int = 0

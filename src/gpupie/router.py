@@ -69,7 +69,11 @@ class Router:
         return self._by_name.get(name)
 
     def slot_limits(self) -> dict[str, int]:
-        return {provider.name: provider.capabilities().max_slots for provider in self.providers}
+        limits = {provider.name: provider.capabilities().max_slots for provider in self.providers}
+        for provider_name, override in self.ledger.slot_overrides.items():
+            if provider_name in limits:
+                limits[provider_name] = override
+        return limits
 
     def explain(self, spec: JobSpec, now: datetime | None = None) -> RoutingPlan:
         ts = now or utc_now()
@@ -201,6 +205,24 @@ class Router:
                 pool=sku.pool,
                 reason=RejectReason.VRAM,
                 detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
+            )
+
+        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
+            return Reject(
+                provider=provider_name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_CPU,
+                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
+            )
+
+        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
+            return Reject(
+                provider=provider_name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_MEM,
+                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
             )
 
         if not spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes * 0.8:

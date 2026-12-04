@@ -34,14 +34,21 @@ def _load_spec_from_args(args: argparse.Namespace) -> JobSpec:
         raise SystemExit("Provide either --spec <file> or --entry <command>.")
 
     entry = shlex.split(args.entry)
+    resource_kwargs: dict[str, Any] = {
+        "gpu": args.gpu,
+        "min_vram_gb": args.min_vram_gb,
+    }
+    if getattr(args, "cpu", None) is not None:
+        resource_kwargs["cpu"] = args.cpu
+    if getattr(args, "mem_gb", None) is not None:
+        resource_kwargs["mem_gb"] = args.mem_gb
+    if getattr(args, "gpus", None) is not None:
+        resource_kwargs["gpus"] = args.gpus
     return JobSpec(
         kind=args.kind,
         entry=entry,
         code=CodeRef(uri=args.cwd),
-        resources=ResourceReq(
-            gpu=args.gpu,
-            min_vram_gb=args.min_vram_gb,
-        ),
+        resources=ResourceReq(**resource_kwargs),
         est_minutes=args.est_minutes,
         max_minutes=args.max_minutes,
         checkpointable=args.checkpointable,
@@ -61,6 +68,9 @@ def _add_spec_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--kind", type=str, default="batch")
     parser.add_argument("--gpu", type=str, default=None)
     parser.add_argument("--min-vram-gb", "--min-vram", dest="min_vram_gb", type=int, default=0)
+    parser.add_argument("--cpu", type=int, default=None)
+    parser.add_argument("--mem-gb", dest="mem_gb", type=int, default=None)
+    parser.add_argument("--gpus", type=int, default=None)
     parser.add_argument("--est-minutes", type=int, default=None)
     parser.add_argument("--max-minutes", type=int, default=60)
     parser.add_argument("--checkpointable", action="store_true")
