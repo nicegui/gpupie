@@ -36,7 +36,7 @@ from gpupie.models import (
     UsageEvent,
     utc_now,
 )
-from gpupie.router import compute_shadow_rate
+from gpupie.router import compute_shadow_rate, gpu_matches
 from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
 
 MCP_URL = os.environ.get("COLAB_MCP_URL", "https://colaboratory.googleapis.com/mcp")
@@ -316,11 +316,17 @@ def _find_incompatible_warm_runtimes(runtimes: list[dict[str, Any]]) -> list[dic
             spec_obj = {}
         variant = str(spec_obj.get("variant") or rt.get("variant") or "").strip().upper()
         accel = str(spec_obj.get("accelerator") or rt.get("accelerator") or "").strip().upper()
+        shape = str(spec_obj.get("shape") or rt.get("shape") or "").strip().upper()
+        if accel in FORBIDDEN_ACCELERATORS:
+            incompatible.append(rt)
+            continue
         if (
             variant == "VARIANT_CPU"
-            or accel in {"", "NONE", "CPU", "ACCELERATOR_UNSPECIFIED"}
-            or accel in FORBIDDEN_ACCELERATORS
+            and accel in {"", "NONE", "CPU", "ACCELERATOR_UNSPECIFIED"}
+            and shape == "SHAPE_HIGHMEM"
         ):
+            continue
+        if variant == "VARIANT_CPU" or accel in {"", "NONE", "CPU", "ACCELERATOR_UNSPECIFIED"}:
             incompatible.append(rt)
     return incompatible
 
@@ -667,11 +673,31 @@ class ColabProvider:
             max_slots=self.max_slots,
             skus=[
                 SkuSpec(
+                    sku="colab-h100",
+                    pool=self.pool_name,
+                    gpu="h100",
+                    vram_gb=80,
+                    gpus=1,
+                    cpu_cores=12.0,
+                    mem_gb=167.0,
+                    max_runtime_minutes=720,
+                    units_per_hour=11.8,
+                    setup_sec=45,
+                    speed_factor=1.6,
+                    extra={
+                        "variant": "VARIANT_GPU",
+                        "accelerator": "H100",
+                        "shape": "SHAPE_STANDARD",
+                    },
+                ),
+                SkuSpec(
                     sku="colab-a100",
                     pool=self.pool_name,
                     gpu="a100-40",
                     vram_gb=40,
                     gpus=1,
+                    cpu_cores=12.0,
+                    mem_gb=83.0,
                     max_runtime_minutes=MAX_RUNTIME_MINUTES,
                     units_per_hour=8.9,
                     setup_sec=45,
@@ -688,6 +714,8 @@ class ColabProvider:
                     gpu="l4",
                     vram_gb=24,
                     gpus=1,
+                    cpu_cores=12.0,
+                    mem_gb=53.0,
                     max_runtime_minutes=MAX_RUNTIME_MINUTES,
                     units_per_hour=1.9,
                     setup_sec=30,
@@ -696,6 +724,24 @@ class ColabProvider:
                         "variant": "VARIANT_GPU",
                         "accelerator": "L4",
                         "shape": "SHAPE_STANDARD",
+                    },
+                ),
+                SkuSpec(
+                    sku="colab-cpu-highmem",
+                    pool=self.pool_name,
+                    gpu="none",
+                    vram_gb=0,
+                    gpus=1,
+                    cpu_cores=8.0,
+                    mem_gb=51.0,
+                    max_runtime_minutes=720,
+                    units_per_hour=0.11,
+                    setup_sec=20,
+                    speed_factor=1.0,
+                    extra={
+                        "variant": "VARIANT_CPU",
+                        "accelerator": "NONE",
+                        "shape": "SHAPE_HIGHMEM",
                     },
                 ),
             ],
@@ -750,12 +796,14 @@ class ColabProvider:
 
         priority = {
             RejectReason.DISALLOWED: 0,
-            RejectReason.VRAM: 1,
+            RejectReason.POOL_EMPTY: 1,
             RejectReason.RUNTIME_LIMIT: 2,
-            RejectReason.POOL_EMPTY: 3,
-            RejectReason.CASH_CAP: 4,
-            RejectReason.COOLDOWN: 5,
-            RejectReason.UNSUPPORTED: 6,
+            RejectReason.CASH_CAP: 3,
+            RejectReason.COOLDOWN: 4,
+            RejectReason.INSUFFICIENT_MEM: 5,
+            RejectReason.INSUFFICIENT_CPU: 6,
+            RejectReason.VRAM: 7,
+            RejectReason.UNSUPPORTED: 8,
         }
         rejects.sort(key=lambda r: priority.get(r.reason, 99))
         return rejects[0]
@@ -917,6 +965,9 @@ class ColabProvider:
                 "pull_globs": pull_globs,
                 "reused_lease": reused_lease,
                 "lease_id": lease.lease_id if reused_lease and lease is not None else None,
+                "variant": sku_spec.extra.get("variant"),
+                "accelerator": sku_spec.extra.get("accelerator"),
+                "shape": sku_spec.extra.get("shape"),
             },
         )
 
@@ -1229,7 +1280,7 @@ class ColabProvider:
         state: QuotaState,
         now: datetime,
     ) -> Quote | Reject:
-        if spec.resources.gpu is not None and spec.resources.gpu != "none" and sku.gpu != spec.resources.gpu:
+        if not gpu_matches(spec.resources.gpu, sku.gpu):
             return Reject(
                 provider=self.name,
                 sku=sku.sku,
@@ -1254,6 +1305,24 @@ class ColabProvider:
                 pool=sku.pool,
                 reason=RejectReason.VRAM,
                 detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
+            )
+
+        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_CPU,
+                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
+            )
+
+        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_MEM,
+                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
             )
 
         if spec.max_minutes > sku.max_runtime_minutes or (
@@ -1351,20 +1420,25 @@ class ColabProvider:
         if isinstance(requested_sku, str) and requested_sku in by_name:
             return by_name[requested_sku]
 
+        def _sku_fits(s: SkuSpec) -> bool:
+            if not gpu_matches(spec.resources.gpu, s.gpu):
+                return False
+            if s.gpus < spec.resources.gpus:
+                return False
+            if s.vram_gb < spec.resources.min_vram_gb:
+                return False
+            if s.cpu_cores > 0 and spec.resources.cpu > s.cpu_cores:
+                return False
+            if s.mem_gb > 0 and spec.resources.mem_gb > s.mem_gb:
+                return False
+            return True
+
         if lease is not None and lease.provider == self.name and lease.sku in by_name:
             leased_sku = by_name[lease.sku]
-            if (
-                leased_sku.vram_gb >= spec.resources.min_vram_gb
-                and (spec.resources.gpu in (None, "none") or leased_sku.gpu == spec.resources.gpu)
-            ):
+            if _sku_fits(leased_sku) and self._is_lease_compatible(lease, leased_sku, spec):
                 return leased_sku
 
-        matching = [
-            s
-            for s in skus
-            if s.vram_gb >= spec.resources.min_vram_gb
-            and (spec.resources.gpu in (None, "none") or s.gpu == spec.resources.gpu)
-        ]
+        matching = [s for s in skus if _sku_fits(s)]
         if not matching:
             raise ColabCapacityError(
                 f"No supported Colab SKU matches gpu={spec.resources.gpu} min_vram_gb={spec.resources.min_vram_gb}"
@@ -1381,7 +1455,18 @@ class ColabProvider:
             return False
         if lease.env_hash and spec.env.env_hash and lease.env_hash != spec.env.env_hash:
             return False
-        return bool(self._lease_runtime_name(lease))
+        if not self._lease_runtime_name(lease):
+            return False
+        lease_spec = lease.extra.get("runtime_spec")
+        if not isinstance(lease_spec, Mapping):
+            lease_spec = lease.extra
+        for key in ("variant", "accelerator", "shape"):
+            lease_val = lease_spec.get(key)
+            if lease_val is not None and str(lease_val).strip():
+                expected = str(sku_spec.extra.get(key) or "").strip()
+                if str(lease_val).strip().upper() != expected.upper():
+                    return False
+        return True
 
     @staticmethod
     def _lease_runtime_name(lease: Lease) -> str:

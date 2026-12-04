@@ -81,18 +81,52 @@ def test_capabilities_and_quote_a100_l4_t4_vram_runtime() -> None:
     caps = provider.capabilities()
     assert caps.provider == "colab"
     assert caps.trust_class == "private"
-    assert {sku.sku for sku in caps.skus} == {"colab-a100", "colab-l4"}
+    assert {sku.sku for sku in caps.skus} == {"colab-h100", "colab-a100", "colab-l4", "colab-cpu-highmem"}
     by_sku = {sku.sku: sku for sku in caps.skus}
+    assert by_sku["colab-h100"].gpu == "h100"
+    assert by_sku["colab-h100"].vram_gb == 80
+    assert by_sku["colab-h100"].gpus == 1
+    assert by_sku["colab-h100"].cpu_cores == pytest.approx(12.0)
+    assert by_sku["colab-h100"].mem_gb == pytest.approx(167.0)
+    assert by_sku["colab-h100"].pool == "colab-cu"
+    assert by_sku["colab-h100"].max_runtime_minutes == 720
+    assert by_sku["colab-h100"].units_per_hour == pytest.approx(11.8)
+    assert by_sku["colab-h100"].speed_factor == pytest.approx(1.6)
+    assert by_sku["colab-h100"].setup_sec == 45
+    assert by_sku["colab-h100"].extra == {
+        "variant": "VARIANT_GPU",
+        "accelerator": "H100",
+        "shape": "SHAPE_STANDARD",
+    }
     assert by_sku["colab-a100"].vram_gb == 40
+    assert by_sku["colab-a100"].cpu_cores == pytest.approx(12.0)
+    assert by_sku["colab-a100"].mem_gb == pytest.approx(83.0)
     assert by_sku["colab-a100"].pool == "colab-cu"
     assert by_sku["colab-a100"].max_runtime_minutes == 1440
     assert by_sku["colab-a100"].units_per_hour == pytest.approx(8.9)
     assert by_sku["colab-a100"].extra["shape"] == "SHAPE_HIGHMEM"
     assert by_sku["colab-l4"].vram_gb == 24
+    assert by_sku["colab-l4"].cpu_cores == pytest.approx(12.0)
+    assert by_sku["colab-l4"].mem_gb == pytest.approx(53.0)
     assert by_sku["colab-l4"].pool == "colab-cu"
     assert by_sku["colab-l4"].max_runtime_minutes == 1440
     assert by_sku["colab-l4"].units_per_hour == pytest.approx(1.9)
     assert by_sku["colab-l4"].extra["shape"] == "SHAPE_STANDARD"
+    assert by_sku["colab-cpu-highmem"].gpu == "none"
+    assert by_sku["colab-cpu-highmem"].vram_gb == 0
+    assert by_sku["colab-cpu-highmem"].gpus == 1
+    assert by_sku["colab-cpu-highmem"].cpu_cores == pytest.approx(8.0)
+    assert by_sku["colab-cpu-highmem"].mem_gb == pytest.approx(51.0)
+    assert by_sku["colab-cpu-highmem"].pool == "colab-cu"
+    assert by_sku["colab-cpu-highmem"].max_runtime_minutes == 720
+    assert by_sku["colab-cpu-highmem"].units_per_hour == pytest.approx(0.11)
+    assert by_sku["colab-cpu-highmem"].speed_factor == pytest.approx(1.0)
+    assert by_sku["colab-cpu-highmem"].setup_sec == 20
+    assert by_sku["colab-cpu-highmem"].extra == {
+        "variant": "VARIANT_CPU",
+        "accelerator": "NONE",
+        "shape": "SHAPE_HIGHMEM",
+    }
 
     state = _colab_quota_state()
 
@@ -113,6 +147,14 @@ def test_capabilities_and_quote_a100_l4_t4_vram_runtime() -> None:
     assert a100_quote.sku == "colab-a100"
     assert a100_quote.vram_gb == 40
 
+    h100_quote = provider.quote(
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(min_vram_gb=80), max_minutes=60),
+        state,
+    )
+    assert isinstance(h100_quote, Quote)
+    assert h100_quote.sku == "colab-h100"
+    assert h100_quote.vram_gb == 80
+
     t4_reject = provider.quote(
         JobSpec(entry=["python3", "train.py"], resources=ResourceReq(gpu="t4", min_vram_gb=16), max_minutes=60),
         state,
@@ -121,7 +163,7 @@ def test_capabilities_and_quote_a100_l4_t4_vram_runtime() -> None:
     assert t4_reject.reason == RejectReason.DISALLOWED
 
     vram_reject = provider.quote(
-        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(min_vram_gb=80), max_minutes=60),
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(min_vram_gb=96), max_minutes=60),
         state,
     )
     assert isinstance(vram_reject, Reject)
@@ -502,3 +544,240 @@ def test_mcp_client_oauth_refresh_quota_header_and_sse_response(tmp_path: Path) 
     assert mcp_calls == 2
     assert seen_headers[-1]["X-goog-user-project"] == "my-quota-proj"
     assert seen_headers[-1]["Authorization"] == "Bearer tok-2"
+
+
+def test_colab_h100_and_cpu_highmem_quote_launch_and_router_match(tmp_path: Path) -> None:
+    from gpupie.ledger import Ledger
+    from gpupie.router import Router
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        calls.append((name, args))
+        if name == "create_runtime":
+            spec_obj = args["runtime"]["runtimeSpec"]
+            return False, "{}", {"name": f"projects/p/locations/us/runtimes/rt-{spec_obj['accelerator'].lower()}"}
+        if name == "execute_code":
+            code = str(args.get("code") or "")
+            if "open(" in code and "'wb'" in code and "code.tar.gz" in code:
+                return False, "{}", {"session": "projects/p/locations/us/sessions/sess-1", "stdout": ""}
+            if "subprocess.Popen" in code:
+                return False, "{}", {"stdout": "12345\n"}
+            return False, "{}", {"stdout": ""}
+        return False, "{}", {}
+
+    provider = ColabProvider(transport=fake_transport)
+    state = _colab_quota_state()
+
+    h100_spec = JobSpec(
+        job_id="job-h100",
+        entry=["python3", "train.py"],
+        resources=ResourceReq(gpu="h100", min_vram_gb=80, cpu=12, mem_gb=160),
+        max_minutes=60,
+    )
+    h100_quote = provider.quote(h100_spec, state)
+    assert isinstance(h100_quote, Quote)
+    assert h100_quote.sku == "colab-h100"
+    assert h100_quote.vram_gb == 80
+
+    cpu_spec = JobSpec(
+        job_id="job-cpu-highmem",
+        entry=["python3", "prep.py"],
+        resources=ResourceReq(gpu="none", gpus=1, min_vram_gb=0, cpu=8, mem_gb=48),
+        max_minutes=60,
+    )
+    cpu_quote = provider.quote(cpu_spec, state)
+    assert isinstance(cpu_quote, Quote)
+    assert cpu_quote.sku == "colab-cpu-highmem"
+    assert cpu_quote.vram_gb == 0
+
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    ledger.upsert_pool(state.pools["colab-cu"])
+    router = Router(providers=[provider], ledger=ledger)
+    plan = router.explain(cpu_spec)
+    assert plan.selected is not None
+    assert plan.selected.provider == "colab"
+    assert plan.selected.sku == "colab-cpu-highmem"
+
+    mem_spec = JobSpec(
+        job_id="job-high-mem",
+        entry=["python3", "train.py"],
+        resources=ResourceReq(min_vram_gb=0, cpu=8, mem_gb=120),
+        max_minutes=60,
+    )
+    mem_quote = provider.quote(mem_spec, state)
+    assert isinstance(mem_quote, Quote)
+    assert mem_quote.sku == "colab-h100"
+
+    h100_handle = provider.launch(h100_spec)
+    assert h100_handle.sku == "colab-h100"
+    assert h100_handle.extra["variant"] == "VARIANT_GPU"
+    assert h100_handle.extra["accelerator"] == "H100"
+    assert h100_handle.extra["shape"] == "SHAPE_STANDARD"
+
+    cpu_handle = provider.launch(cpu_spec)
+    assert cpu_handle.sku == "colab-cpu-highmem"
+    assert cpu_handle.extra["variant"] == "VARIANT_CPU"
+    assert cpu_handle.extra["accelerator"] == "NONE"
+    assert cpu_handle.extra["shape"] == "SHAPE_HIGHMEM"
+
+    create_specs = [c[1]["runtime"]["runtimeSpec"] for c in calls if c[0] == "create_runtime"]
+    assert create_specs == [
+        {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"},
+        {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_HIGHMEM"},
+    ]
+
+
+def test_colab_cpu_mem_rejections_and_lease_compatibility() -> None:
+    provider = ColabProvider(transport=lambda name, args, timeout: (False, "{}", {}))
+    state = _colab_quota_state()
+
+    cpu_reject_all = provider.quote(
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(min_vram_gb=16, cpu=16), max_minutes=60),
+        state,
+    )
+    assert isinstance(cpu_reject_all, Reject)
+    assert cpu_reject_all.reason == RejectReason.INSUFFICIENT_CPU
+
+    cpu_reject_highmem = provider.quote(
+        JobSpec(entry=["python3", "prep.py"], resources=ResourceReq(gpu="none", cpu=10), max_minutes=60),
+        state,
+    )
+    assert isinstance(cpu_reject_highmem, Reject)
+    assert cpu_reject_highmem.reason == RejectReason.INSUFFICIENT_CPU
+
+    mem_reject_all = provider.quote(
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(min_vram_gb=16, mem_gb=200), max_minutes=60),
+        state,
+    )
+    assert isinstance(mem_reject_all, Reject)
+    assert mem_reject_all.reason == RejectReason.INSUFFICIENT_MEM
+
+    mem_reject_l4 = provider.quote(
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(gpu="l4", mem_gb=64), max_minutes=60),
+        state,
+    )
+    assert isinstance(mem_reject_l4, Reject)
+    assert mem_reject_l4.reason == RejectReason.INSUFFICIENT_MEM
+
+    mem_reject_cpu = provider.quote(
+        JobSpec(entry=["python3", "prep.py"], resources=ResourceReq(gpu="none", mem_gb=64), max_minutes=60),
+        state,
+    )
+    assert isinstance(mem_reject_cpu, Reject)
+    assert mem_reject_cpu.reason == RejectReason.INSUFFICIENT_MEM
+
+    by_sku = {s.sku: s for s in provider.capabilities().skus}
+    h100_sku = by_sku["colab-h100"]
+    cpu_sku = by_sku["colab-cpu-highmem"]
+    h100_job = JobSpec(entry=["python3", "train.py"], resources=ResourceReq(gpu="h100"))
+    cpu_job = JobSpec(entry=["python3", "prep.py"], resources=ResourceReq(gpu="none"))
+
+    matching_h100_lease = Lease(
+        lease_id="lease-h100",
+        provider="colab",
+        sku="colab-h100",
+        env_hash=h100_job.env.env_hash,
+        expires_at=utc_now() + timedelta(minutes=30),
+        extra={
+            "runtime_name": "rt-h100",
+            "variant": "VARIANT_GPU",
+            "accelerator": "H100",
+            "shape": "SHAPE_STANDARD",
+        },
+    )
+    assert provider._is_lease_compatible(matching_h100_lease, h100_sku, h100_job) is True
+
+    wrong_shape_lease = Lease(
+        lease_id="lease-h100-bad-shape",
+        provider="colab",
+        sku="colab-h100",
+        env_hash=h100_job.env.env_hash,
+        expires_at=utc_now() + timedelta(minutes=30),
+        extra={
+            "runtime_name": "rt-h100",
+            "variant": "VARIANT_GPU",
+            "accelerator": "H100",
+            "shape": "SHAPE_HIGHMEM",
+        },
+    )
+    assert provider._is_lease_compatible(wrong_shape_lease, h100_sku, h100_job) is False
+
+    wrong_variant_lease = Lease(
+        lease_id="lease-cpu-bad-variant",
+        provider="colab",
+        sku="colab-cpu-highmem",
+        env_hash=cpu_job.env.env_hash,
+        expires_at=utc_now() + timedelta(minutes=30),
+        extra={
+            "runtime_name": "rt-cpu",
+            "runtime_spec": {
+                "variant": "VARIANT_GPU",
+                "accelerator": "NONE",
+                "shape": "SHAPE_HIGHMEM",
+            },
+        },
+    )
+    assert provider._is_lease_compatible(wrong_variant_lease, cpu_sku, cpu_job) is False
+
+    wrong_accel_lease = Lease(
+        lease_id="lease-h100-bad-accel",
+        provider="colab",
+        sku="colab-h100",
+        env_hash=h100_job.env.env_hash,
+        expires_at=utc_now() + timedelta(minutes=30),
+        extra={
+            "runtime_name": "rt-h100",
+            "variant": "VARIANT_GPU",
+            "accelerator": "A100",
+            "shape": "SHAPE_STANDARD",
+        },
+    )
+    assert provider._is_lease_compatible(wrong_accel_lease, h100_sku, h100_job) is False
+
+    matching_cpu_lease = Lease(
+        lease_id="lease-cpu",
+        provider="colab",
+        sku="colab-cpu-highmem",
+        env_hash=cpu_job.env.env_hash,
+        expires_at=utc_now() + timedelta(minutes=30),
+        extra={
+            "runtime_name": "rt-cpu-highmem",
+            "variant": "VARIANT_CPU",
+            "accelerator": "NONE",
+            "shape": "SHAPE_HIGHMEM",
+        },
+    )
+    assert provider._is_lease_compatible(matching_cpu_lease, cpu_sku, cpu_job) is True
+
+
+def test_reap_orphans_preserves_recent_cpu_highmem_runtime() -> None:
+    deleted: list[str] = []
+    recent_ts = (utc_now() - timedelta(minutes=5)).isoformat()
+    runtimes = [
+        {
+            "name": "rt-cpu-highmem-valid",
+            "state": "RUNNING",
+            "createTime": recent_ts,
+            "runtimeSpec": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_HIGHMEM"},
+        },
+        {
+            "name": "rt-cpu-standard-incompatible",
+            "state": "RUNNING",
+            "createTime": recent_ts,
+            "runtimeSpec": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
+        },
+    ]
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        if name == "list_runtimes":
+            return False, "{}", {"runtimes": runtimes}
+        if name == "delete_runtime":
+            deleted.append(str(args["name"]))
+            return False, "{}", {}
+        return False, "{}", {}
+
+    provider = ColabProvider(transport=fake_transport, orphan_max_age_sec=3600)
+    reaped = provider.reap_orphans()
+    assert reaped == ["rt-cpu-standard-incompatible"]
+    assert deleted == ["rt-cpu-standard-incompatible"]
