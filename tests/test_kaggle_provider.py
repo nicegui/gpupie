@@ -45,11 +45,13 @@ class FakeKaggleRunner:
         *,
         status_sequence: list[CommandResult] | None = None,
         push_result: CommandResult | None = None,
+        delete_result: CommandResult | None = None,
         output_source_dir: Path | None = None,
         execute_runner_in: Path | None = None,
     ) -> None:
         self.status_sequence = list(status_sequence or [])
         self.push_result = push_result or CommandResult(returncode=0, stdout="Kernel version 1 successfully pushed.")
+        self.delete_result = delete_result or CommandResult(returncode=0, stdout="Kernel deleted successfully")
         self.output_source_dir = output_source_dir
         self.execute_runner_in = execute_runner_in
         self.calls: list[list[str]] = []
@@ -103,6 +105,9 @@ class FakeKaggleRunner:
                     shutil.copytree(src_out, dest_dir / "magpie_out", symlinks=True, dirs_exist_ok=True)
             return CommandResult(returncode=0, stdout="Output files downloaded.")
 
+        if cmd[1:3] == ["kernels", "delete"]:
+            return self.delete_result
+
         raise AssertionError(f"Unexpected command: {cmd}")
 
 
@@ -148,6 +153,8 @@ def test_capabilities_and_protocol_conformance(tmp_path: Path) -> None:
     assert sku.gpu == "t4"
     assert sku.vram_gb == 16
     assert sku.gpus == 2
+    assert sku.cpu_cores == 4.0
+    assert sku.mem_gb == 29.0
     assert sku.max_runtime_minutes == KAGGLE_MAX_RUNTIME_MINUTES
     assert sku.units_per_hour == 1.0
     assert sku.setup_sec == 90
@@ -215,6 +222,22 @@ def test_quote_accepts_t4_and_rejects_vram_and_runtime_limits(tmp_path: Path) ->
     cb_reject = provider.quote(ok_spec, _make_state(circuit_broken=True), now=now)
     assert isinstance(cb_reject, Reject)
     assert cb_reject.reason == RejectReason.COOLDOWN
+
+    cpu_reject = provider.quote(
+        ok_spec.model_copy(update={"resources": ResourceReq(gpu="t4", min_vram_gb=16, cpu=8)}),
+        state,
+        now=now,
+    )
+    assert isinstance(cpu_reject, Reject)
+    assert cpu_reject.reason == RejectReason.INSUFFICIENT_CPU
+
+    mem_reject = provider.quote(
+        ok_spec.model_copy(update={"resources": ResourceReq(gpu="t4", min_vram_gb=16, mem_gb=32)}),
+        state,
+        now=now,
+    )
+    assert isinstance(mem_reject, Reject)
+    assert mem_reject.reason == RejectReason.INSUFFICIENT_MEM
 
 
 def test_credential_resolution_sources_and_missing_auth_error(tmp_path: Path) -> None:
@@ -452,3 +475,73 @@ def test_fetch_outputs_blocks_symlinks_and_path_traversal(tmp_path: Path) -> Non
     assert artifacts == ["safe.txt"]
     assert (dest / "safe.txt").read_text(encoding="utf-8") == "safe"
     assert not (dest / "escape.txt").exists()
+
+
+def test_launch_wires_dataset_model_kernel_sources_into_metadata(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "train.py").write_text("print('ok')\n", encoding="utf-8")
+
+    runner = FakeKaggleRunner()
+    provider = KaggleProvider(
+        runner=runner,
+        work_root=tmp_path / "work",
+        kaggle_json_path=tmp_path / "missing.json",
+        env={"KAGGLE_USERNAME": "alice", "KAGGLE_KEY": "k-secret"},
+    )
+    spec_with_sources = JobSpec(
+        job_id="kaggle-sources",
+        code=CodeRef(uri=str(code_dir)),
+        entry=["python", "train.py"],
+        extra={
+            "dataset_sources": ["alice/dataset-a", "bob/dataset-b"],
+            "model_sources": ["alice/model-v1/pytorch/default/1"],
+            "kernel_sources": ["alice/upstream-kernel"],
+        },
+    )
+    provider.launch(spec_with_sources)
+    metadata = json.loads((runner.pushed_dirs[0] / "kernel-metadata.json").read_text(encoding="utf-8"))
+    assert metadata["dataset_sources"] == ["alice/dataset-a", "bob/dataset-b"]
+    assert metadata["model_sources"] == ["alice/model-v1/pytorch/default/1"]
+    assert metadata["kernel_sources"] == ["alice/upstream-kernel"]
+
+    spec_default = JobSpec(
+        job_id="kaggle-no-sources",
+        code=CodeRef(uri=str(code_dir)),
+        entry=["python", "train.py"],
+    )
+    provider.launch(spec_default)
+    metadata_default = json.loads((runner.pushed_dirs[1] / "kernel-metadata.json").read_text(encoding="utf-8"))
+    assert metadata_default["dataset_sources"] == []
+    assert metadata_default["model_sources"] == []
+    assert metadata_default["kernel_sources"] == []
+
+
+def test_cancel_invokes_remote_delete_and_handles_errors_cleanly(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "train.py").write_text("print('ok')\n", encoding="utf-8")
+    spec = JobSpec(job_id="kaggle-cancel", code=CodeRef(uri=str(code_dir)), entry=["python", "train.py"])
+    env = {"KAGGLE_USERNAME": "alice", "KAGGLE_KEY": "k-secret"}
+
+    ok_runner = FakeKaggleRunner()
+    provider = KaggleProvider(runner=ok_runner, work_root=tmp_path / "w1", env=env)
+    handle = provider.launch(spec)
+    provider.cancel(handle)
+
+    assert ["kaggle", "kernels", "delete", "-y", handle.remote_id] in ok_runner.calls
+    status = provider.poll(handle)
+    assert status.state == AttemptState.CANCELLED
+    assert status.extra.get("cancel_status") == "deleted"
+
+    unsupported_runner = FakeKaggleRunner(
+        delete_result=CommandResult(returncode=2, stderr="kaggle kernels: error: invalid choice: 'delete'")
+    )
+    provider_err = KaggleProvider(runner=unsupported_runner, work_root=tmp_path / "w2", env=env)
+    handle_err = provider_err.launch(spec)
+    provider_err.cancel(handle_err)
+
+    status_err = provider_err.poll(handle_err)
+    assert status_err.state == AttemptState.CANCELLED
+    assert status_err.extra.get("cancel_status") == "unsupported"
+    assert "invalid choice" in status_err.extra.get("cancel_error", "")

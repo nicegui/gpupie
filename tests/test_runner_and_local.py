@@ -27,7 +27,7 @@ from gpupie.models import (
     UsageEvent,
     utc_now,
 )
-from gpupie.providers.local import LocalProvider
+from gpupie.providers.local import LocalHardwareInfo, LocalProvider
 from gpupie.router import Router
 from gpupie.runner import JobRunner
 
@@ -286,3 +286,174 @@ def test_oom_retries_once_on_larger_vram_and_quota_exhausted_failovers(tmp_path:
     assert len(result.attempts) == 2
     assert result.attempts[0].failure == FailureClass.OOM
     assert result.attempts[1].provider == "big"
+
+
+def test_local_provider_auto_detects_apple_silicon_mps_and_quotes_correctly(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "gpupie.providers.local.detect_local_hardware",
+        lambda: LocalHardwareInfo(cpu_cores=10.0, mem_gb=32.0, mps_available=True, mps_vram_gb=24),
+    )
+    local = LocalProvider(runs_root=tmp_path / "runs")
+    caps = local.capabilities()
+    sku_map = {sku.sku: sku for sku in caps.skus}
+
+    assert list(sku_map.keys()) == ["local-cpu", "local-mps"]
+    assert sku_map["local-cpu"].gpu == "none"
+    assert sku_map["local-cpu"].vram_gb == 0
+    assert sku_map["local-cpu"].cpu_cores == 10.0
+    assert sku_map["local-cpu"].mem_gb == 32.0
+    assert sku_map["local-mps"].gpu == "mps"
+    assert sku_map["local-mps"].vram_gb == 24
+    assert sku_map["local-mps"].cpu_cores == 10.0
+    assert sku_map["local-mps"].mem_gb == 32.0
+
+    state = QuotaState()
+    mps_quote = local.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="mps", min_vram_gb=16)),
+        state,
+    )
+    assert isinstance(mps_quote, Quote)
+    assert mps_quote.sku == "local-mps"
+    assert mps_quote.vram_gb == 24
+
+    any_gpu_quote = local.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu=None, min_vram_gb=16)),
+        state,
+    )
+    assert isinstance(any_gpu_quote, Quote)
+    assert any_gpu_quote.sku == "local-mps"
+
+    cpu_quote = local.quote(
+        JobSpec(entry=["python", "cpu.py"], resources=ResourceReq(gpu=None, min_vram_gb=0)),
+        state,
+    )
+    assert isinstance(cpu_quote, Quote)
+    assert cpu_quote.sku == "local-cpu"
+
+    too_big = local.quote(
+        JobSpec(entry=["python", "big.py"], resources=ResourceReq(gpu=None, min_vram_gb=40)),
+        state,
+    )
+    assert isinstance(too_big, Reject)
+    assert too_big.reason == RejectReason.VRAM
+
+    ledger = Ledger(db_path=tmp_path / "mps.db")
+    ledger.upsert_pool(Pool(name="local-default", provider="local", unit="none", granted=0.0))
+    router = Router(providers=[local], ledger=ledger)
+    mps_plan = router.explain(JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="mps", min_vram_gb=8)))
+    assert mps_plan.selected is not None
+    assert mps_plan.selected.sku == "local-mps"
+    cpu_plan = router.explain(JobSpec(entry=["python", "cpu.py"], resources=ResourceReq(gpu=None, min_vram_gb=0)))
+    assert cpu_plan.selected is not None
+    assert cpu_plan.selected.sku == "local-cpu"
+
+
+def test_local_provider_explicit_gpu_or_auto_detect_false_preserves_legacy_behavior(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "gpupie.providers.local.detect_local_hardware",
+        lambda: LocalHardwareInfo(cpu_cores=12.0, mem_gb=64.0, mps_available=True, mps_vram_gb=48),
+    )
+
+    explicit = LocalProvider(runs_root=tmp_path / "r1", gpu="none", vram_gb=0)
+    assert [s.sku for s in explicit.capabilities().skus] == ["local-cpu"]
+
+    disabled = LocalProvider(runs_root=tmp_path / "r2", auto_detect=False)
+    assert [s.sku for s in disabled.capabilities().skus] == ["local-cpu"]
+
+    custom_mps = LocalProvider(runs_root=tmp_path / "r3", mps_vram_gb=12)
+    sku_map = {s.sku: s for s in custom_mps.capabilities().skus}
+    assert sku_map["local-mps"].vram_gb == 12
+
+
+def test_local_provider_zero_copy_input_staging_and_copy_fallback(tmp_path: Path) -> None:
+    src_file = tmp_path / "weights.bin"
+    src_file.write_text("payload-bytes", encoding="utf-8")
+    src_dir = tmp_path / "dataset"
+    src_dir.mkdir()
+    (src_dir / "part.txt").write_text("row-1", encoding="utf-8")
+
+    local = LocalProvider(runs_root=tmp_path / "runs", auto_detect=False)
+    spec_zero_copy = JobSpec(
+        job_id="job-zero-copy",
+        entry=[sys.executable, "-c", "print('ok')"],
+        code=CodeRef(uri=str(tmp_path)),
+        inputs=[
+            DataRef(name="weights.bin", uri=str(src_file)),
+            DataRef(name="dataset", uri=str(src_dir)),
+        ],
+    )
+    h1 = local.launch(spec_zero_copy)
+    in_dir1 = Path(h1.workdir or "") / "in"
+    staged_file1 = in_dir1 / "weights.bin"
+    staged_dir1 = in_dir1 / "dataset"
+    assert staged_file1.read_text(encoding="utf-8") == "payload-bytes"
+    assert staged_file1.stat().st_ino == src_file.stat().st_ino
+    assert staged_dir1.is_symlink()
+    assert (staged_dir1 / "part.txt").read_text(encoding="utf-8") == "row-1"
+    local._procs[h1.remote_id].wait(timeout=5)
+
+    spec_copy = JobSpec(
+        job_id="job-copy-inputs",
+        entry=[sys.executable, "-c", "print('ok')"],
+        code=CodeRef(uri=str(tmp_path)),
+        inputs=[
+            DataRef(name="weights.bin", uri=str(src_file)),
+            DataRef(name="dataset", uri=str(src_dir)),
+        ],
+        extra={"copy_inputs": True},
+    )
+    h2 = local.launch(spec_copy)
+    in_dir2 = Path(h2.workdir or "") / "in"
+    staged_file2 = in_dir2 / "weights.bin"
+    staged_dir2 = in_dir2 / "dataset"
+    assert staged_file2.read_text(encoding="utf-8") == "payload-bytes"
+    assert staged_file2.stat().st_ino != src_file.stat().st_ino
+    assert not staged_dir2.is_symlink()
+    assert (staged_dir2 / "part.txt").read_text(encoding="utf-8") == "row-1"
+    local._procs[h2.remote_id].wait(timeout=5)
+
+
+def test_local_provider_forwards_extra_env_without_overwriting_magpie_vars(tmp_path: Path) -> None:
+    ledger = Ledger(db_path=tmp_path / "env.db")
+    ledger.upsert_pool(Pool(name="local-default", provider="local", unit="none", granted=0.0))
+
+    script = tmp_path / "check_env.py"
+    script.write_text(
+        "\n".join(
+            [
+                "import json, os, pathlib",
+                "out = pathlib.Path(os.environ['MAGPIE_OUT']) / 'env.json'",
+                "out.write_text(json.dumps({",
+                "  'custom': os.environ.get('CUSTOM_TOKEN'),",
+                "  'job_id': os.environ.get('MAGPIE_JOB_ID'),",
+                "  'non_str': os.environ.get('NON_STR'),",
+                "}))",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    local = LocalProvider(runs_root=tmp_path / "runs", auto_detect=False)
+    router = Router(providers=[local], ledger=ledger)
+    runner = JobRunner(router=router, ledger=ledger, outputs_root=tmp_path / "outputs")
+    spec = JobSpec(
+        job_id="job-env-check",
+        entry=[sys.executable, str(script)],
+        code=CodeRef(uri=str(tmp_path)),
+        extra={
+            "env": {
+                "CUSTOM_TOKEN": "secret-xyz",
+                "MAGPIE_JOB_ID": "hijacked-id",
+                "NON_STR": 123,
+            }
+        },
+    )
+    result = runner.run(spec)
+    assert result.status == "ok"
+    assert result.outputs_uri is not None
+    env_data = json.loads((Path(result.outputs_uri) / "env.json").read_text(encoding="utf-8"))
+    assert env_data["custom"] == "secret-xyz"
+    assert env_data["job_id"] == "job-env-check"
+    assert env_data["non_str"] is None

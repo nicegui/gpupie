@@ -46,6 +46,8 @@ KAGGLE_UNITS_PER_HOUR = 1.0
 KAGGLE_VRAM_GB = 16
 KAGGLE_GPU_COUNT = 2
 KAGGLE_TOTAL_VRAM_GB = 32
+KAGGLE_CPU_CORES = 4.0
+KAGGLE_MEM_GB = 29.0
 KAGGLE_WORKING_ROOT = "/kaggle/working"
 KAGGLE_CLI_TIMEOUT_SEC = 120.0
 DEFAULT_KAGGLE_JSON_PATH = Path.home() / ".kaggle" / "kaggle.json"
@@ -398,8 +400,27 @@ class _TrackedKaggleRun:
     log_tail: str = ""
     rc_payload: dict[str, Any] | None = None
     cancelled: bool = False
+    cancel_status: str = ""
+    cancel_error: str = ""
     active: bool = True
     reconciled: bool = False
+
+
+def _normalize_source_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        return [stripped] if stripped else []
+    if isinstance(raw, Sequence):
+        items: list[str] = []
+        for entry in raw:
+            if isinstance(entry, str):
+                stripped = entry.strip()
+                if stripped:
+                    items.append(stripped)
+        return items
+    return []
 
 
 class KaggleProvider:
@@ -443,6 +464,8 @@ class KaggleProvider:
                     gpu="t4",
                     vram_gb=KAGGLE_VRAM_GB,
                     gpus=KAGGLE_GPU_COUNT,
+                    cpu_cores=KAGGLE_CPU_CORES,
+                    mem_gb=KAGGLE_MEM_GB,
                     max_runtime_minutes=KAGGLE_MAX_RUNTIME_MINUTES,
                     units_per_hour=KAGGLE_UNITS_PER_HOUR,
                     setup_sec=KAGGLE_DEFAULT_SETUP_SEC,
@@ -506,10 +529,10 @@ class KaggleProvider:
             "is_private": True,
             "enable_gpu": True,
             "enable_internet": True,
-            "dataset_sources": [],
-            "competition_sources": [],
-            "kernel_sources": [],
-            "model_sources": [],
+            "dataset_sources": _normalize_source_list(spec.extra.get("dataset_sources")),
+            "competition_sources": _normalize_source_list(spec.extra.get("competition_sources")),
+            "kernel_sources": _normalize_source_list(spec.extra.get("kernel_sources")),
+            "model_sources": _normalize_source_list(spec.extra.get("model_sources")),
         }
         metadata_path = kernel_dir / "kernel-metadata.json"
         runner_path = kernel_dir / "runner.py"
@@ -575,7 +598,17 @@ class KaggleProvider:
             tracked = self._runs.get(h.remote_id)
             if tracked is not None and tracked.cancelled:
                 elapsed = max(0.0, time.monotonic() - tracked.started_monotonic)
-                return AttemptStatus(state=AttemptState.CANCELLED, elapsed_sec=elapsed, message="cancelled")
+                extra: dict[str, Any] = {}
+                if tracked.cancel_status:
+                    extra["cancel_status"] = tracked.cancel_status
+                if tracked.cancel_error:
+                    extra["cancel_error"] = tracked.cancel_error
+                return AttemptStatus(
+                    state=AttemptState.CANCELLED,
+                    elapsed_sec=elapsed,
+                    message=tracked.cancel_error or "cancelled",
+                    extra=extra,
+                )
 
         creds = self._resolve_credentials()
         cli_env = self._build_cli_env(creds)
@@ -743,6 +776,39 @@ class KaggleProvider:
             if tracked is not None:
                 tracked.cancelled = True
                 tracked.active = False
+
+        cancel_status = ""
+        cancel_error = ""
+        try:
+            creds = self._resolve_credentials()
+            cli_env = self._build_cli_env(creds)
+            result = self.runner.run(
+                [self.kaggle_bin, "kernels", "delete", "-y", h.remote_id],
+                env=cli_env,
+                timeout_sec=self.cli_timeout_sec,
+            )
+            combined = f"{result.stdout}\n{result.stderr}".strip()
+            if result.returncode == 0:
+                cancel_status = "deleted"
+            else:
+                lower = combined.lower()
+                if "invalid choice" in lower or "unrecognized arguments" in lower or "not supported" in lower:
+                    cancel_status = "unsupported"
+                else:
+                    cancel_status = "error"
+                cancel_error = combined or f"kaggle kernels delete failed (rc={result.returncode})"
+        except KaggleAuthError as exc:
+            cancel_status = "auth_missing"
+            cancel_error = str(exc)
+        except (KaggleProviderError, OSError) as exc:
+            cancel_status = "error"
+            cancel_error = str(exc)
+
+        with self._lock:
+            tracked = self._runs.get(h.remote_id)
+            if tracked is not None:
+                tracked.cancel_status = cancel_status
+                tracked.cancel_error = cancel_error
 
     def reap_orphans(self) -> list[str]:
         return []
@@ -937,6 +1003,24 @@ class KaggleProvider:
                 pool=sku.pool,
                 reason=RejectReason.VRAM,
                 detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
+            )
+
+        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_CPU,
+                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
+            )
+
+        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_MEM,
+                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
             )
 
         if not spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes * 0.8:

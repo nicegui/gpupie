@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import signal
 import subprocess
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from gpupie.models import (
@@ -23,8 +26,90 @@ from gpupie.models import (
     UsageEvent,
     utc_now,
 )
+from gpupie.router import gpu_matches
 
 DEFAULT_RUNS_ROOT = Path.home() / ".local" / "share" / "gpupie" / "runs"
+
+
+@dataclass(frozen=True)
+class LocalHardwareInfo:
+    cpu_cores: float
+    mem_gb: float
+    mps_available: bool
+    mps_vram_gb: int
+
+
+def _detect_total_mem_gb() -> float:
+    if platform.system() == "Darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                raw = proc.stdout.strip()
+                if raw.isdigit():
+                    return round(int(raw) / (1024**3), 2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if hasattr(os, "sysconf"):
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if isinstance(page_size, int) and isinstance(phys_pages, int) and page_size > 0 and phys_pages > 0:
+                return round((page_size * phys_pages) / (1024**3), 2)
+        except (OSError, ValueError):
+            pass
+
+    return 0.0
+
+
+def detect_local_hardware() -> LocalHardwareInfo:
+    cpu_cores = float(os.cpu_count() or 1)
+    mem_gb = _detect_total_mem_gb()
+    mps_available = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+    mps_vram_gb = max(1, int(mem_gb * 0.75)) if mps_available and mem_gb > 0 else 0
+    return LocalHardwareInfo(
+        cpu_cores=cpu_cores,
+        mem_gb=mem_gb,
+        mps_available=mps_available,
+        mps_vram_gb=mps_vram_gb,
+    )
+
+
+def _stage_input(src: Path, dst: Path, *, copy_inputs: bool = False) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+
+    if copy_inputs:
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+        return
+
+    src_resolved = src.resolve()
+    if src.is_dir():
+        try:
+            os.symlink(src_resolved, dst, target_is_directory=True)
+        except OSError:
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        return
+
+    try:
+        os.link(src_resolved, dst)
+    except OSError:
+        try:
+            os.symlink(src_resolved, dst)
+        except OSError:
+            shutil.copy2(src, dst)
 
 
 class LocalProvider:
@@ -34,64 +119,163 @@ class LocalProvider:
         self,
         runs_root: str | Path | None = None,
         pool_name: str = "local-default",
-        vram_gb: int = 0,
-        gpu: str = "none",
+        vram_gb: int | None = None,
+        gpu: str | None = None,
         max_slots: int = 2,
+        auto_detect: bool | None = None,
+        cpu_cores: float | None = None,
+        mem_gb: float | None = None,
+        mps_vram_gb: int | None = None,
     ) -> None:
         self.runs_root = Path(runs_root).expanduser() if runs_root else DEFAULT_RUNS_ROOT
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self.pool_name = pool_name
-        self.vram_gb = vram_gb
-        self.gpu = gpu
         self.max_slots = max_slots
+
+        explicit_hw_override = gpu is not None or vram_gb is not None
+        should_auto_detect = (not explicit_hw_override) if auto_detect is None else auto_detect
+        self.auto_detect = should_auto_detect
+
+        if should_auto_detect:
+            hw = detect_local_hardware()
+            self.gpu = gpu if gpu is not None else "none"
+            self.vram_gb = vram_gb if vram_gb is not None else 0
+            self.cpu_cores = cpu_cores if cpu_cores is not None else hw.cpu_cores
+            self.mem_gb = mem_gb if mem_gb is not None else hw.mem_gb
+            self.mps_available = hw.mps_available
+            if mps_vram_gb is not None:
+                self.mps_vram_gb = mps_vram_gb
+            elif self.mps_available and self.mem_gb > 0:
+                self.mps_vram_gb = max(1, int(self.mem_gb * 0.75))
+            else:
+                self.mps_vram_gb = 0
+        else:
+            self.gpu = gpu if gpu is not None else "none"
+            self.vram_gb = vram_gb if vram_gb is not None else 0
+            self.cpu_cores = cpu_cores if cpu_cores is not None else 0.0
+            self.mem_gb = mem_gb if mem_gb is not None else 0.0
+            self.mps_available = False
+            self.mps_vram_gb = 0
+
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
         self._started_monotonic: dict[str, float] = {}
         self._log_handles: dict[str, object] = {}
+
+    def _build_skus(self) -> list[SkuSpec]:
+        skus = [
+            SkuSpec(
+                sku="local-cpu",
+                pool=self.pool_name,
+                gpu=self.gpu,
+                vram_gb=self.vram_gb,
+                gpus=1,
+                cpu_cores=self.cpu_cores,
+                mem_gb=self.mem_gb,
+                max_runtime_minutes=1440,
+                units_per_hour=0.0,
+                setup_sec=0,
+                speed_factor=1.0,
+            )
+        ]
+        if self.mps_available and self.mps_vram_gb > 0:
+            skus.append(
+                SkuSpec(
+                    sku="local-mps",
+                    pool=self.pool_name,
+                    gpu="mps",
+                    vram_gb=self.mps_vram_gb,
+                    gpus=1,
+                    cpu_cores=self.cpu_cores,
+                    mem_gb=self.mem_gb,
+                    max_runtime_minutes=1440,
+                    units_per_hour=0.0,
+                    setup_sec=0,
+                    speed_factor=1.0,
+                )
+            )
+        return skus
 
     def capabilities(self) -> ProviderCaps:
         return ProviderCaps(
             provider=self.name,
             trust_class="private",
             max_slots=self.max_slots,
-            skus=[
-                SkuSpec(
-                    sku="local-cpu",
-                    pool=self.pool_name,
-                    gpu=self.gpu,
-                    vram_gb=self.vram_gb,
-                    gpus=1,
-                    max_runtime_minutes=1440,
-                    units_per_hour=0.0,
-                    setup_sec=0,
-                    speed_factor=1.0,
-                )
-            ],
+            skus=self._build_skus(),
             supports_checkpoint=True,
         )
 
-    def quote(self, spec: JobSpec, state: QuotaState) -> Quote | Reject:
-        if spec.resources.min_vram_gb > self.vram_gb:
+    def _evaluate_local_sku(self, sku: SkuSpec, spec: JobSpec) -> Quote | Reject:
+        if not gpu_matches(spec.resources.gpu, sku.gpu):
             return Reject(
                 provider=self.name,
-                sku="local-cpu",
-                pool=self.pool_name,
-                reason=RejectReason.VRAM,
-                detail=f"local vram {self.vram_gb}GB < {spec.resources.min_vram_gb}GB",
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.UNSUPPORTED,
+                detail=f"requested gpu={spec.resources.gpu}, sku has {sku.gpu}",
             )
+        if sku.gpus < spec.resources.gpus:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.UNSUPPORTED,
+                detail=f"requested {spec.resources.gpus} GPUs, sku has {sku.gpus}",
+            )
+        if spec.resources.min_vram_gb > sku.vram_gb:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.VRAM,
+                detail=f"local vram {sku.vram_gb}GB < {spec.resources.min_vram_gb}GB",
+            )
+        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_CPU,
+                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
+            )
+        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_MEM,
+                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
+            )
+
         est_minutes = spec.est_minutes if spec.est_minutes is not None else spec.max_minutes
         return Quote(
             provider=self.name,
-            sku="local-cpu",
-            pool=self.pool_name,
+            sku=sku.sku,
+            pool=sku.pool,
             est_cost_units=0.0,
             shadow_cost_usd=0.0,
             est_cash_usd=0.0,
             est_start_sec=0,
             est_run_sec=max(1, est_minutes * 60),
             score=0.0001 * max(1, est_minutes * 60),
-            vram_gb=self.vram_gb,
+            vram_gb=sku.vram_gb,
             reasons=["local execution"],
         )
+
+    def quote(self, spec: JobSpec, state: QuotaState) -> Quote | Reject:
+        skus = self._build_skus()
+        prefer_mps = spec.resources.gpu == "mps" or spec.resources.min_vram_gb > 0
+        ordered = sorted(skus, key=lambda s: (0 if (prefer_mps and s.sku == "local-mps") or (not prefer_mps and s.sku == "local-cpu") else 1))
+
+        first_reject: Reject | None = None
+        for sku in ordered:
+            outcome = self._evaluate_local_sku(sku, spec)
+            if isinstance(outcome, Quote):
+                return outcome
+            if first_reject is None:
+                first_reject = outcome
+
+        assert first_reject is not None
+        return first_reject
 
     def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
         attempt = int(spec.extra.get("_attempt", 1))
@@ -102,20 +286,24 @@ class LocalProvider:
         for directory in (in_dir, out_dir, ckpt_dir):
             directory.mkdir(parents=True, exist_ok=True)
 
+        copy_inputs = spec.extra.get("copy_inputs") is True
         for data_ref in spec.inputs:
             src = Path(data_ref.uri).expanduser()
             if src.exists():
                 dst = in_dir / data_ref.name
-                if src.is_dir():
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(src, dst)
+                _stage_input(src, dst, copy_inputs=copy_inputs)
 
         log_path = attempt_dir / "output.log"
         pid_path = attempt_dir / "pid"
         deadline_ts = int(time.time() + spec.max_minutes * 60)
 
         env = os.environ.copy()
+        extra_env = spec.extra.get("env")
+        if isinstance(extra_env, Mapping):
+            for key, value in extra_env.items():
+                if isinstance(key, str) and isinstance(value, str) and not key.startswith("MAGPIE_"):
+                    env[key] = value
+
         env.update(
             {
                 "MAGPIE_IN": str(in_dir),
@@ -147,9 +335,16 @@ class LocalProvider:
         self._started_monotonic[remote_id] = time.monotonic()
         self._log_handles[remote_id] = log_file
 
+        default_sku = (
+            "local-mps"
+            if (self.mps_available and self.mps_vram_gb > 0 and (spec.resources.gpu == "mps" or spec.resources.min_vram_gb > 0))
+            else "local-cpu"
+        )
+        selected_sku = str(spec.extra.get("_sku", default_sku))
+
         return Handle(
             provider=self.name,
-            sku="local-cpu",
+            sku=selected_sku,
             pool=self.pool_name,
             job_id=spec.job_id,
             attempt=attempt,
