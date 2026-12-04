@@ -982,6 +982,35 @@ th {
       </aside>
     </div>
   </section>
+
+  <section class="panel" aria-label="Sweeps">
+    <div class="section-header">
+      <h2 class="section-title">Sweeps</h2>
+      <span id="sweeps-count" class="section-meta mono">0 sweeps</span>
+    </div>
+    <div class="jobs-split">
+      <div class="jobs-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Sweep ID</th>
+              <th>Name</th>
+              <th>Progress</th>
+              <th>Best Metric</th>
+            </tr>
+          </thead>
+          <tbody id="sweeps-tbody">
+            <tr><td colspan="5" class="empty-state">No sweeps recorded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <aside id="sweep-drawer" class="drawer" aria-label="Sweep Detail Drawer">
+        <div class="empty-state">Select a sweep row to inspect variant status, provider, elapsed time, GPU%, and metric.</div>
+      </aside>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -989,6 +1018,8 @@ const state = {
   overview: null,
   selectedJobId: null,
   selectedJobDetail: null,
+  selectedSweepId: null,
+  selectedSweepDetail: null,
   filter: "all",
   search: "",
   autoRefresh: true,
@@ -1415,6 +1446,126 @@ async function selectJob(jobId) {
   }
 }
 
+function formatVariantSummary(variant) {
+  if (!variant || typeof variant !== "object") return "—";
+  const keys = Object.keys(variant).sort();
+  if (!keys.length) return "—";
+  return keys.map((k) => `${k}=${variant[k]}`).join(", ");
+}
+
+function bestSweepMetric(sweep) {
+  const items = (sweep && sweep.result && Array.isArray(sweep.result.items)) ? sweep.result.items : [];
+  let best = null;
+  for (const item of items) {
+    if (item && item.metric !== null && item.metric !== undefined && !Number.isNaN(Number(item.metric))) {
+      const val = Number(item.metric);
+      if (best === null || val > best) best = val;
+    }
+  }
+  return best;
+}
+
+function renderSweepsTable(sweeps) {
+  const tbody = document.getElementById("sweeps-tbody");
+  const countEl = document.getElementById("sweeps-count");
+  countEl.textContent = `${sweeps.length} sweep${sweeps.length === 1 ? "" : "s"}`;
+
+  if (!sweeps.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty-state">No sweeps recorded yet.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = sweeps.map((sweep) => {
+    const selectedClass = sweep.sweep_id === state.selectedSweepId ? "selected" : "";
+    const best = bestSweepMetric(sweep);
+    const bestText = best !== null ? fmtNum(best, 4) : "—";
+    const progressText = `${sweep.succeeded ?? 0}/${sweep.total ?? 0}`;
+    return `
+      <tr class="job-row ${selectedClass}" data-sweep-id="${esc(sweep.sweep_id)}">
+        <td><span class="pill mono ${statusPillClass(sweep.status)}">${esc(sweep.status)}</span></td>
+        <td class="mono">${esc(sweep.sweep_id)}</td>
+        <td>${esc(sweep.name || "—")}</td>
+        <td class="mono">${esc(progressText)}</td>
+        <td class="mono">${esc(bestText)}</td>
+      </tr>
+    `;
+  }).join("");
+
+  tbody.querySelectorAll("tr[data-sweep-id]").forEach((row) => {
+    row.addEventListener("click", () => {
+      const id = row.getAttribute("data-sweep-id");
+      selectSweep(id);
+    });
+  });
+}
+
+function renderSweepDrawer(sweep) {
+  const drawer = document.getElementById("sweep-drawer");
+  if (!sweep) {
+    drawer.innerHTML = '<div class="empty-state">Select a sweep row to inspect variant status, provider, elapsed time, GPU%, and metric.</div>';
+    return;
+  }
+
+  const items = (sweep.result && Array.isArray(sweep.result.items)) ? sweep.result.items : [];
+  const elapsed = sweep.result ? sweep.result.elapsed_sec : null;
+  const best = bestSweepMetric(sweep);
+
+  drawer.innerHTML = `
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title mono">${esc(sweep.sweep_id)} <span class="pill mono ${statusPillClass(sweep.status)}">${esc(sweep.status)}</span></div>
+        <div class="drawer-cmd mono">${esc(sweep.name || "(unnamed sweep)")} | ${sweep.succeeded ?? 0}/${sweep.total ?? 0} ok | ${sweep.failed ?? 0} failed${elapsed !== null && elapsed !== undefined ? ` | Elapsed ${esc(fmtElapsed(elapsed))}` : ""}${best !== null ? ` | Best ${esc(fmtNum(best, 4))}` : ""}</div>
+      </div>
+    </div>
+    <div class="jobs-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Variant</th>
+            <th>Status</th>
+            <th>Provider</th>
+            <th>Elapsed</th>
+            <th>GPU%</th>
+            <th>Metric</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${items.length ? items.map((item) => {
+            const providerSku = item.provider && item.sku ? `${item.provider}/${item.sku}` : (item.provider || "—");
+            const gpuText = item.gpu_util_avg !== null && item.gpu_util_avg !== undefined ? `${fmtNum(item.gpu_util_avg, 1)}%` : "—";
+            const metricText = item.metric !== null && item.metric !== undefined ? fmtNum(item.metric, 4) : "—";
+            return `
+              <tr>
+                <td class="mono">${esc(item.index)}</td>
+                <td class="mono">${esc(formatVariantSummary(item.variant))}</td>
+                <td><span class="pill mono ${statusPillClass(item.status)}">${esc(item.status)}</span></td>
+                <td class="mono">${esc(providerSku)}</td>
+                <td class="mono">${esc(fmtElapsed(item.elapsed_sec))}</td>
+                <td class="mono">${esc(gpuText)}</td>
+                <td class="mono">${esc(metricText)}</td>
+              </tr>
+            `;
+          }).join("") : '<tr><td colspan="7" class="empty-state">No variant results yet.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+async function selectSweep(sweepId) {
+  state.selectedSweepId = sweepId;
+  if (state.overview) {
+    renderSweepsTable(state.overview.sweeps || []);
+  }
+  try {
+    state.selectedSweepDetail = await apiJson(`/api/sweeps/${encodeURIComponent(sweepId)}`);
+    renderSweepDrawer(state.selectedSweepDetail);
+  } catch (err) {
+    showToast(`Failed to load sweep ${sweepId}: ${err.message}`, "danger");
+  }
+}
+
 function readSpecForm() {
   const form = document.getElementById("spec-form");
   const fd = new FormData(form);
@@ -1547,7 +1698,10 @@ function scheduleNextPoll() {
     state.timerId = null;
   }
   const jobs = (state.overview && state.overview.jobs) || [];
-  const hasActive = jobs.some((j) => j.state === "running" || j.state === "queued");
+  const sweeps = (state.overview && state.overview.sweeps) || [];
+  const hasActive =
+    jobs.some((j) => j.state === "running" || j.state === "queued") ||
+    sweeps.some((s) => s.status === "running");
   const intervalSec = hasActive ? 3 : 10;
   const liveLabel = document.getElementById("live-label");
   const liveBtn = document.getElementById("btn-live");
@@ -1568,6 +1722,7 @@ async function refreshAll() {
     state.overview = overview;
     renderPools(overview.quota || {});
     renderJobsTable(overview.jobs || []);
+    renderSweepsTable(overview.sweeps || []);
     const stamp = new Date().toLocaleTimeString();
     document.getElementById("sync-meta").textContent = `Updated ${stamp}`;
 
@@ -1576,6 +1731,13 @@ async function refreshAll() {
       if (detail) {
         state.selectedJobDetail = detail;
         renderJobDrawer(detail);
+      }
+    }
+    if (state.selectedSweepId) {
+      const sweepDetail = await apiJson(`/api/sweeps/${encodeURIComponent(state.selectedSweepId)}`).catch(() => null);
+      if (sweepDetail) {
+        state.selectedSweepDetail = sweepDetail;
+        renderSweepDrawer(sweepDetail);
       }
     }
   } catch (err) {

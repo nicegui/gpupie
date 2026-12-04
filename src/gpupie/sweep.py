@@ -6,7 +6,7 @@ import json
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -287,35 +287,62 @@ class SweepRunner:
         variants = expand_variants(spec.matrix, spec.variants)
         stop_event = threading.Event()
         max_workers = max(1, spec.max_concurrency)
+        spec_json = spec.model_dump_json()
 
         items: list[SweepItemResult] = []
         total_cost_by_pool: dict[str, float] = {}
+        progress_lock = threading.Lock()
+        ledger = getattr(self.runner, "ledger", None)
+
+        def _build_snapshot(elapsed: float) -> SweepResult:
+            ordered = sorted(items, key=lambda i: i.index)
+            succeeded = sum(1 for item in ordered if item.status == "ok")
+            failed = sum(1 for item in ordered if item.status != "ok")
+            return SweepResult(
+                sweep_id=spec.sweep_id,
+                name=spec.name,
+                total=len(variants),
+                succeeded=succeeded,
+                failed=failed,
+                elapsed_sec=round(max(0.0, elapsed), 3),
+                total_cost_by_pool=dict(total_cost_by_pool),
+                items=ordered,
+            )
+
+        def _persist(status: str) -> SweepResult:
+            snapshot = _build_snapshot(time.monotonic() - started)
+            if ledger is not None:
+                ledger.upsert_sweep(
+                    sweep_id=spec.sweep_id,
+                    name=spec.name,
+                    status=status,
+                    total=snapshot.total,
+                    succeeded=snapshot.succeeded,
+                    failed=snapshot.failed,
+                    spec_json=spec_json,
+                    result_json=snapshot.model_dump_json(),
+                )
+            return snapshot
+
+        _persist("running")
 
         with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="gpupie-sweep") as pool:
             futures = [
                 pool.submit(self._run_variant, spec, idx, variant, stop_event)
                 for idx, variant in enumerate(variants)
             ]
-            for fut in futures:
+            for fut in as_completed(futures):
                 item, metered = fut.result()
-                items.append(item)
-                for pool_name, units in metered.items():
-                    total_cost_by_pool[pool_name] = total_cost_by_pool.get(pool_name, 0.0) + float(units)
+                with progress_lock:
+                    items.append(item)
+                    for pool_name, units in metered.items():
+                        total_cost_by_pool[pool_name] = total_cost_by_pool.get(pool_name, 0.0) + float(units)
+                    _persist("running")
 
-        items.sort(key=lambda i: i.index)
-        succeeded = sum(1 for item in items if item.status == "ok")
-        failed = sum(1 for item in items if item.status != "ok")
-
-        return SweepResult(
-            sweep_id=spec.sweep_id,
-            name=spec.name,
-            total=len(items),
-            succeeded=succeeded,
-            failed=failed,
-            elapsed_sec=round(max(0.0, time.monotonic() - started), 3),
-            total_cost_by_pool=total_cost_by_pool,
-            items=items,
-        )
+        with progress_lock:
+            final_failed = sum(1 for item in items if item.status != "ok")
+            final_status = "ok" if final_failed == 0 else "failed"
+            return _persist(final_status)
 
 
 def _format_variant(variant: dict[str, Any]) -> str:

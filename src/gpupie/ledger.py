@@ -177,6 +177,19 @@ class Ledger:
                     reason TEXT NOT NULL,
                     tripped_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS sweeps (
+                    sweep_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    total INTEGER NOT NULL,
+                    succeeded INTEGER NOT NULL,
+                    failed INTEGER NOT NULL,
+                    spec_json TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             self._migrate_schema(conn)
@@ -916,3 +929,88 @@ class Ledger:
                 )
                 for row in rows
             ]
+
+    def _row_to_sweep(self, row: sqlite3.Row) -> dict[str, Any]:
+        spec_payload: Any = None
+        if row["spec_json"]:
+            try:
+                spec_payload = json.loads(row["spec_json"])
+            except json.JSONDecodeError:
+                spec_payload = None
+        result_payload: Any = None
+        if row["result_json"]:
+            try:
+                result_payload = json.loads(row["result_json"])
+            except json.JSONDecodeError:
+                result_payload = None
+        return {
+            "sweep_id": row["sweep_id"],
+            "name": row["name"],
+            "status": row["status"],
+            "total": int(row["total"]),
+            "succeeded": int(row["succeeded"]),
+            "failed": int(row["failed"]),
+            "spec": spec_payload,
+            "result": result_payload,
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def upsert_sweep(
+        self,
+        sweep_id: str,
+        name: str,
+        status: str,
+        total: int,
+        succeeded: int,
+        failed: int,
+        spec_json: str,
+        result_json: str,
+    ) -> None:
+        ts = _dt_to_iso(utc_now()) or ""
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO sweeps (
+                    sweep_id, name, status, total, succeeded, failed,
+                    spec_json, result_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sweep_id) DO UPDATE SET
+                    name = excluded.name,
+                    status = excluded.status,
+                    total = excluded.total,
+                    succeeded = excluded.succeeded,
+                    failed = excluded.failed,
+                    spec_json = excluded.spec_json,
+                    result_json = excluded.result_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    sweep_id,
+                    name,
+                    status,
+                    int(total),
+                    int(succeeded),
+                    int(failed),
+                    spec_json,
+                    result_json,
+                    ts,
+                    ts,
+                ),
+            )
+
+    def get_sweep(self, sweep_id: str) -> dict[str, Any] | None:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM sweeps WHERE sweep_id = ?",
+                (sweep_id,),
+            ).fetchone()
+            return self._row_to_sweep(row) if row is not None else None
+
+    def list_sweeps(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sweeps ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._row_to_sweep(row) for row in rows]

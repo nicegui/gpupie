@@ -4,6 +4,7 @@ import argparse
 import json
 import shlex
 import sys
+import time
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ import yaml
 
 from gpupie.mcp_server import GpupieMCPTools, run_mcp_server
 from gpupie.models import CodeRef, JobSpec, JobState, ResourceReq
-from gpupie.runtime import build_runtime
+from gpupie.runtime import Runtime, build_runtime
 from gpupie.service import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -21,7 +22,7 @@ from gpupie.service import (
     uninstall_service,
 )
 from gpupie.smoke import run_provider_smoke
-from gpupie.sweep import SweepRunner, SweepSpec, format_sweep_table
+from gpupie.sweep import SweepResult, SweepRunner, SweepSpec, format_sweep_table
 from gpupie.web import create_server, reap_all_providers
 
 
@@ -167,6 +168,104 @@ def _print_json(payload: Any) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
+_TERMINAL_JOB_STATES = {JobState.OK, JobState.FAILED, JobState.CANCELLED}
+
+
+def _read_job_logs(rt: Runtime, job_id: str, tail: int) -> str:
+    active_handles = getattr(rt.runner, "_active_handles", {})
+    if job_id in active_handles:
+        return rt.runner.logs(job_id, tail=tail)
+
+    local_provider = rt.router.get_provider("local")
+    runs_root = getattr(local_provider, "runs_root", None)
+    if runs_root is not None:
+        job_dir = Path(runs_root) / job_id
+        if job_dir.is_dir():
+            attempt_logs = sorted(
+                job_dir.glob("attempt-*/output.log"),
+                key=lambda p: (
+                    int(p.parent.name.split("-", 1)[1])
+                    if "-" in p.parent.name and p.parent.name.split("-", 1)[1].isdigit()
+                    else 0
+                ),
+            )
+            if attempt_logs and attempt_logs[-1].is_file():
+                content = attempt_logs[-1].read_text(encoding="utf-8", errors="replace")
+                if tail > 0:
+                    return "\n".join(content.splitlines()[-tail:])
+                return content
+
+    return rt.runner.logs(job_id, tail=tail)
+
+
+def _follow_job_logs(rt: Runtime, job_id: str, tail: int, interval: float) -> None:
+    prev_lines: list[str] = []
+    first_emit = True
+    poll_sec = max(0.01, float(interval))
+
+    def _emit_delta(text: str) -> None:
+        nonlocal prev_lines, first_emit
+        if not text:
+            return
+        lines = text.splitlines()
+        if not lines:
+            return
+        if first_emit:
+            start_idx = max(0, len(lines) - tail) if tail > 0 else 0
+            for line in lines[start_idx:]:
+                print(line, flush=True)
+            prev_lines = lines
+            first_emit = False
+            return
+        if len(lines) >= len(prev_lines) and lines[: len(prev_lines)] == prev_lines:
+            new_lines = lines[len(prev_lines) :]
+        else:
+            new_lines = lines
+        for line in new_lines:
+            print(line, flush=True)
+        prev_lines = lines
+
+    try:
+        while True:
+            job = rt.ledger.get_job(job_id)
+            _emit_delta(_read_job_logs(rt, job_id, tail=0))
+            if job is None or job["state"] in _TERMINAL_JOB_STATES:
+                _emit_delta(_read_job_logs(rt, job_id, tail=0))
+                break
+            time.sleep(poll_sec)
+    except KeyboardInterrupt:
+        pass
+
+
+def _format_sweep_list_table(sweeps: list[dict[str, Any]]) -> str:
+    headers = ("sweep_id", "name", "status", "progress", "failed", "updated_at")
+    rows: list[tuple[str, ...]] = [
+        (
+            str(s.get("sweep_id", "")),
+            str(s.get("name") or "-"),
+            str(s.get("status", "")),
+            f"{s.get('succeeded', 0)}/{s.get('total', 0)}",
+            str(s.get("failed", 0)),
+            str(s.get("updated_at") or "-"),
+        )
+        for s in sweeps
+    ]
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], len(cell))
+
+    def _fmt_row(values: tuple[str, ...]) -> str:
+        return "  ".join(val.ljust(widths[i]) for i, val in enumerate(values))
+
+    lines = [
+        _fmt_row(headers),
+        "  ".join("-" * w for w in widths),
+        *(_fmt_row(r) for r in rows),
+    ]
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gpm")
     parser.add_argument("--db", type=str, default=None)
@@ -185,6 +284,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs = sub.add_parser("logs")
     p_logs.add_argument("job_id", type=str)
     p_logs.add_argument("--tail", type=int, default=200)
+    p_logs.add_argument("-f", "--follow", action="store_true")
+    p_logs.add_argument("--interval", type=float, default=1.5)
 
     p_cancel = sub.add_parser("cancel")
     p_cancel.add_argument("job_id", type=str)
@@ -205,6 +306,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sweep.add_argument("--metric-regex", type=str, default=None)
     p_sweep.add_argument("--metric-key", type=str, default=None)
     p_sweep.add_argument("--table", action="store_true")
+    p_sweep.add_argument("--list", action="store_true", dest="list_sweeps")
+    p_sweep.add_argument("--status", type=str, default=None, dest="sweep_status_id")
+    p_sweep.add_argument("--limit", type=int, default=50)
 
     sub.add_parser("mcp")
 
@@ -267,8 +371,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if payload.get("found") else 1
 
     if args.command == "logs":
-        text = rt.runner.logs(args.job_id, tail=args.tail)
-        print(text)
+        if args.follow:
+            _follow_job_logs(rt, args.job_id, tail=args.tail, interval=args.interval)
+        else:
+            text = _read_job_logs(rt, args.job_id, tail=args.tail)
+            print(text)
         return 0
 
     if args.command == "cancel":
@@ -292,6 +399,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "sweep":
+        if args.list_sweeps:
+            sweeps = rt.ledger.list_sweeps(limit=args.limit)
+            if args.table:
+                print(_format_sweep_list_table(sweeps))
+            else:
+                _print_json({"sweeps": sweeps})
+            return 0
+        if args.sweep_status_id:
+            sweep_row = rt.ledger.get_sweep(args.sweep_status_id)
+            if sweep_row is None:
+                _print_json({"sweep_id": args.sweep_status_id, "found": False})
+                return 1
+            if args.table and isinstance(sweep_row.get("result"), dict):
+                print(format_sweep_table(SweepResult.model_validate(sweep_row["result"])))
+            else:
+                _print_json(sweep_row)
+            return 0
         sweep_spec = _load_sweep_spec_from_args(args)
         sweep_result = SweepRunner(rt.runner).run(sweep_spec)
         if args.table:

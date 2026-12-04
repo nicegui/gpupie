@@ -159,11 +159,13 @@ def build_overview_payload(runtime: Runtime, job_limit: int = 50) -> dict[str, A
     }
     providers = [provider.capabilities().model_dump(mode="json") for provider in runtime.providers]
     jobs = [_serialize_job_row(row) for row in runtime.ledger.list_jobs(limit=job_limit)]
+    sweeps = runtime.ledger.list_sweeps(limit=20)
     return {
         "generated_at": now.isoformat(),
         "quota": quota,
         "providers": providers,
         "jobs": jobs,
+        "sweeps": sweeps,
     }
 
 
@@ -266,6 +268,25 @@ class GpupieRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/overview":
                 self._send_json(HTTPStatus.OK, build_overview_payload(self.server.runtime))
                 return
+
+            if path == "/api/sweeps":
+                sweeps = self.server.runtime.ledger.list_sweeps(limit=50)
+                self._send_json(HTTPStatus.OK, {"sweeps": sweeps})
+                return
+
+            if path.startswith("/api/sweeps/"):
+                rest = path[len("/api/sweeps/"):]
+                if rest and "/" not in rest:
+                    sweep_id = unquote(rest)
+                    sweep = self.server.runtime.ledger.get_sweep(sweep_id)
+                    if sweep is None:
+                        self._send_json(
+                            HTTPStatus.NOT_FOUND,
+                            {"error": "sweep not found", "sweep_id": sweep_id},
+                        )
+                        return
+                    self._send_json(HTTPStatus.OK, sweep)
+                    return
 
             if path.startswith("/api/jobs/"):
                 rest = path[len("/api/jobs/"):]
