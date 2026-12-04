@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
+import subprocess
+import sys
+import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,6 +16,7 @@ from gpupie.classifier import classify_failure
 from gpupie.ledger import Ledger
 from gpupie.models import (
     AttemptState,
+    CodeRef,
     FailureClass,
     JobSpec,
     Pool,
@@ -24,6 +30,8 @@ from gpupie.models import (
 )
 from gpupie.providers.hf_jobs import (
     HF_JOBS_MAX_RUNTIME_MINUTES,
+    HF_JOBS_OUTPUT_MARKER_BEGIN,
+    HF_JOBS_OUTPUT_MARKER_END,
     CommandResult,
     CommandRunner,
     HFJobsAuthError,
@@ -42,6 +50,7 @@ class FakeCommandRunner:
         self.logs_by_id: dict[str, str] = {}
         self.ps_jobs: list[dict[str, Any]] = []
         self.cancelled_ids: list[str] = []
+        self.rclone_files: dict[str, dict[str, bytes]] = {}
 
     def run(
         self,
@@ -75,6 +84,13 @@ class FakeCommandRunner:
             return CommandResult(returncode=0, stdout=f"Cancelled {job_id}\n")
         if args[:3] == ["hf", "jobs", "ps"]:
             return CommandResult(returncode=0, stdout=json.dumps(self.ps_jobs))
+        if args[:2] == ["rclone", "copy"] and len(args) >= 4:
+            remote_src, local_dest = args[2], Path(args[3])
+            for rel, content in self.rclone_files.get(remote_src, {}).items():
+                target = local_dest / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            return CommandResult(returncode=0, stdout="")
         return CommandResult(returncode=1, stderr=f"unexpected command: {args}")
 
 
@@ -430,3 +446,222 @@ def test_hf_jobs_high_cpu_ram_and_multi_gpu_selection(
     assert handle.sku == "hf-a10g-largex2"
     launch_args, _ = runner.calls[-1]
     assert launch_args[launch_args.index("--flavor") + 1] == "a10g-largex2"
+
+
+def test_hf_a10g_alias_matches_a10_and_a10g(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    runner = FakeCommandRunner()
+    provider = HFJobsProvider(runner=runner, token_path=tmp_path / "missing_token")
+    state = QuotaState(pools={"hf-cash": _hf_cash_pool(granted=500.0)})
+
+    for requested_gpu in ("a10", "a10g"):
+        q = provider.quote(
+            JobSpec(
+                entry=["python", "train.py"],
+                resources=ResourceReq(gpu=requested_gpu, min_vram_gb=24),
+                max_minutes=60,
+                max_cash_usd=10.0,
+            ),
+            state,
+            now=now,
+        )
+        assert isinstance(q, Quote)
+        assert q.sku == "hf-a10g"
+        assert q.extra["flavor"] == "a10g-small"
+
+    q_multi_a10 = provider.quote(
+        JobSpec(
+            entry=["python", "train.py"],
+            resources=ResourceReq(gpu="a10", gpus=2),
+            max_minutes=60,
+            max_cash_usd=10.0,
+        ),
+        state,
+        now=now,
+    )
+    assert isinstance(q_multi_a10, Quote)
+    assert q_multi_a10.sku == "hf-a10g-largex2"
+
+    monkeypatch.setenv("HF_TOKEN", "hf_test_a10_alias")
+    for requested_gpu in ("a10", "a10g"):
+        handle = provider.launch(
+            JobSpec(
+                entry=["python", "train.py"],
+                resources=ResourceReq(gpu=requested_gpu, min_vram_gb=24),
+                max_minutes=30,
+                max_cash_usd=5.0,
+                extra={"skip_code_bundle": True},
+            )
+        )
+        assert handle.sku == "hf-a10g"
+        launch_args, _ = runner.calls[-1]
+        assert launch_args[launch_args.index("--flavor") + 1] == "a10g-small"
+
+
+def test_hf_jobs_code_and_rclone_staging_and_wrapper_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test_staging")
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "run.py").write_text(
+        "\n".join(
+            [
+                "import json, os, pathlib, stat",
+                "rclone_path = os.environ['RCLONE_CONFIG']",
+                "assert stat.S_IMODE(os.stat(rclone_path).st_mode) == 0o600",
+                "assert 'hf_rclone_secret' in pathlib.Path(rclone_path).read_text(encoding='utf-8')",
+                "out_dir = pathlib.Path(os.environ['MAGPIE_OUT'])",
+                "(out_dir / 'metrics.json').write_text(json.dumps({'acc': 0.99}), encoding='utf-8')",
+                "pathlib.Path('results').mkdir(exist_ok=True)",
+                "pathlib.Path('results/summary.json').write_text(json.dumps({'ok': True}), encoding='utf-8')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rclone_file = tmp_path / "rclone.conf"
+    rclone_file.write_text("[gdrive]\ntoken = hf_rclone_secret\n", encoding="utf-8")
+
+    runner = FakeCommandRunner()
+    runner.next_job_id = "hfjob-staged-1"
+    provider = HFJobsProvider(runner=runner, token_path=tmp_path / "missing_token")
+
+    spec = JobSpec(
+        job_id="job-hf-stage",
+        entry=[sys.executable, "scripts/run.py"],
+        code=CodeRef(uri=str(repo)),
+        resources=ResourceReq(gpu="a10g", min_vram_gb=24),
+        max_minutes=30,
+        max_cash_usd=5.0,
+        extra={
+            "rclone_config_path": str(rclone_file),
+            "pull_globs": ["results/*.json"],
+        },
+    )
+    handle = provider.launch(spec)
+    assert handle.extra["code_staged"] is True
+    assert handle.extra["rclone_staged"] is True
+
+    launch_args, _ = runner.calls[0]
+    env_flags = _extract_env_flags(launch_args)
+    assert "GPUPIE_CODE_BUNDLE_B64" in env_flags
+    assert "GPUPIE_RCLONE_CONF_B64" in env_flags
+    assert env_flags["GPUPIE_PULL_GLOBS"] == '["results/*.json"]'
+
+    bundle_raw = base64.b64decode(env_flags["GPUPIE_CODE_BUNDLE_B64"])
+    with tarfile.open(fileobj=io.BytesIO(bundle_raw), mode="r:gz") as tf:
+        assert "scripts/run.py" in tf.getnames()
+    assert base64.b64decode(env_flags["GPUPIE_RCLONE_CONF_B64"]) == rclone_file.read_bytes()
+
+    wrapper_idx = launch_args.index("-c")
+    wrapper_code = launch_args[wrapper_idx + 1]
+    run_env = dict(env_flags)
+    run_env["GPUPIE_CODE_DIR"] = str(tmp_path / "sim_code")
+    run_env["MAGPIE_IN"] = str(tmp_path / "sim_in")
+    run_env["MAGPIE_OUT"] = str(tmp_path / "sim_out")
+    run_env["MAGPIE_CKPT"] = str(tmp_path / "sim_ckpt")
+    rclone_tmp = tmp_path / "sim_rclone.conf"
+    run_env["GPUPIE_RCLONE_CONF_PATH"] = str(rclone_tmp)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", wrapper_code, sys.executable, "scripts/run.py"],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not rclone_tmp.exists()
+    assert HF_JOBS_OUTPUT_MARKER_BEGIN in proc.stdout
+
+    runner.logs_by_id[handle.remote_id] = proc.stdout
+    dest = tmp_path / "fetched_outputs"
+    pulled = provider.fetch_outputs(handle, str(dest))
+    assert pulled == ["metrics.json", "results/summary.json"]
+    assert json.loads((dest / "metrics.json").read_text(encoding="utf-8")) == {"acc": 0.99}
+    assert json.loads((dest / "results" / "summary.json").read_text(encoding="utf-8")) == {"ok": True}
+
+    skip_handle = provider.launch(
+        JobSpec(
+            job_id="job-hf-skip",
+            entry=["python", "train.py"],
+            code=CodeRef(uri=str(repo)),
+            resources=ResourceReq(gpu="t4"),
+            max_minutes=30,
+            max_cash_usd=5.0,
+            extra={"skip_code_bundle": True},
+        )
+    )
+    assert skip_handle.extra["code_staged"] is False
+    skip_args, _ = runner.calls[-1]
+    assert "GPUPIE_CODE_BUNDLE_B64" not in _extract_env_flags(skip_args)
+
+
+def test_hf_jobs_fetch_outputs_traversal_rejection_and_rclone_pull(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test_outputs")
+    runner = FakeCommandRunner()
+    runner.next_job_id = "hfjob-inline-1"
+    provider = HFJobsProvider(runner=runner, token_path=tmp_path / "missing_token")
+
+    handle = provider.launch(
+        JobSpec(
+            job_id="job-hf-inline",
+            entry=["python", "train.py"],
+            resources=ResourceReq(gpu="t4"),
+            max_minutes=30,
+            max_cash_usd=5.0,
+            extra={"skip_code_bundle": True},
+        )
+    )
+    payload = {
+        "nested/report.json": base64.b64encode(b'{"safe": true}').decode("ascii"),
+        "../escape.txt": base64.b64encode(b"evil").decode("ascii"),
+        "/etc/passwd": base64.b64encode(b"evil2").decode("ascii"),
+        "a/../../escape2.txt": base64.b64encode(b"evil3").decode("ascii"),
+    }
+    runner.logs_by_id[handle.remote_id] = (
+        f"training done\n{HF_JOBS_OUTPUT_MARKER_BEGIN}{json.dumps(payload)}{HF_JOBS_OUTPUT_MARKER_END}\n"
+    )
+
+    out_dir = tmp_path / "inline_out"
+    pulled = provider.fetch_outputs(handle, str(out_dir))
+    assert pulled == ["nested/report.json"]
+    assert json.loads((out_dir / "nested" / "report.json").read_text(encoding="utf-8")) == {"safe": True}
+    assert not (tmp_path / "escape.txt").exists()
+    assert not (tmp_path / "escape2.txt").exists()
+
+    rclone_file = tmp_path / "rclone.conf"
+    rclone_file.write_text("[gdrive]\ntoken = tok\n", encoding="utf-8")
+    runner.next_job_id = "hfjob-rclone-1"
+    runner.rclone_files["gdrive:hf-out/job-rclone"] = {
+        "checkpoints/best.txt": b"weights-ok",
+        "metrics.csv": b"step,loss\n1,0.1\n",
+    }
+    rclone_handle = provider.launch(
+        JobSpec(
+            job_id="job-hf-rclone",
+            entry=["python", "train.py"],
+            resources=ResourceReq(gpu="t4"),
+            max_minutes=30,
+            max_cash_usd=5.0,
+            extra={
+                "skip_code_bundle": True,
+                "rclone_config_path": str(rclone_file),
+                "rclone_out_remote": "gdrive:hf-out/job-rclone",
+            },
+        )
+    )
+    rclone_dest = tmp_path / "rclone_out"
+    rclone_pulled = provider.fetch_outputs(rclone_handle, str(rclone_dest))
+    assert rclone_pulled == ["checkpoints/best.txt", "metrics.csv"]
+    assert (rclone_dest / "checkpoints" / "best.txt").read_bytes() == b"weights-ok"
+    rclone_calls = [c for c in runner.calls if c[0][:2] == ["rclone", "copy"]]
+    assert len(rclone_calls) == 1
+    assert rclone_calls[0][1] == {"RCLONE_CONFIG": str(rclone_file)}

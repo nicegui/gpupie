@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from gpupie.bundle import pack_workspace_bundle
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -38,7 +41,128 @@ HF_JOBS_DEFAULT_IMAGE = "pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime"
 HF_JOBS_REMOTE_IN_DIR = "/workspace/in"
 HF_JOBS_REMOTE_OUT_DIR = "/workspace/out"
 HF_JOBS_REMOTE_CKPT_DIR = "/workspace/ckpt"
+HF_JOBS_REMOTE_CODE_DIR = "/workspace/code"
+HF_JOBS_REMOTE_RCLONE_CONF = "/tmp/.gpupie_hf_rclone.conf"
+HF_JOBS_OUTPUT_MARKER_BEGIN = "__GPUPIE_HF_OUTPUTS_B64_BEGIN__"
+HF_JOBS_OUTPUT_MARKER_END = "__GPUPIE_HF_OUTPUTS_B64_END__"
+HF_JOBS_MAX_INLINE_OUTPUT_FILE_BYTES = 1 * 1024 * 1024
+HF_JOBS_MAX_INLINE_OUTPUT_TOTAL_BYTES = 4 * 1024 * 1024
 DEFAULT_HF_TOKEN_PATH = Path.home() / ".cache" / "huggingface" / "token"
+_HF_GPU_EQUIV: frozenset[str] = frozenset({"a10", "a10g"})
+
+_HF_JOB_WRAPPER_PY = """
+import base64, glob, io, json, os, pathlib, subprocess, sys, tarfile
+
+def _safe_rel(raw):
+    cleaned = str(raw).strip().replace("\\\\", "/").lstrip("/")
+    if not cleaned:
+        return None
+    parts = pathlib.Path(cleaned).parts
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    return pathlib.Path(*parts).as_posix()
+
+for env_key in ("MAGPIE_IN", "MAGPIE_OUT", "MAGPIE_CKPT"):
+    d = os.environ.get(env_key, "").strip()
+    if d:
+        os.makedirs(d, exist_ok=True)
+
+code_b64 = os.environ.get("GPUPIE_CODE_BUNDLE_B64", "").strip()
+if code_b64:
+    code_dir = pathlib.Path(os.environ.get("GPUPIE_CODE_DIR", "/workspace/code")).resolve()
+    code_dir.mkdir(parents=True, exist_ok=True)
+    raw = base64.b64decode(code_b64)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            rel = _safe_rel(member.name)
+            if not rel:
+                continue
+            target = (code_dir / rel).resolve()
+            try:
+                target.relative_to(code_dir)
+            except ValueError:
+                continue
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is not None:
+                    target.write_bytes(src.read())
+                    os.chmod(target, member.mode & 0o777)
+    os.chdir(str(code_dir))
+    prev_pp = os.environ.get("PYTHONPATH", "").strip()
+    os.environ["PYTHONPATH"] = f"{code_dir}:{prev_pp}" if prev_pp else str(code_dir)
+
+rclone_path = ""
+rclone_b64 = os.environ.get("GPUPIE_RCLONE_CONF_B64", "").strip()
+if rclone_b64:
+    rclone_path = os.environ.get("GPUPIE_RCLONE_CONF_PATH", "/tmp/.gpupie_hf_rclone.conf")
+    with open(rclone_path, "wb") as fh:
+        fh.write(base64.b64decode(rclone_b64))
+    os.chmod(rclone_path, 0o600)
+    os.environ["RCLONE_CONFIG"] = rclone_path
+
+rc = 1
+try:
+    proc = subprocess.run(sys.argv[1:])
+    rc = proc.returncode
+finally:
+    max_file = 1024 * 1024
+    max_total = 4 * 1024 * 1024
+    collected = {}
+    total = 0
+
+    def _add_file(rel_name, path_obj):
+        global total
+        rel = _safe_rel(rel_name)
+        if not rel or rel in collected or not path_obj.is_file() or path_obj.is_symlink():
+            return
+        size = path_obj.stat().st_size
+        if size > max_file or total + size > max_total:
+            return
+        collected[rel] = base64.b64encode(path_obj.read_bytes()).decode("ascii")
+        total += size
+
+    out_dir_raw = os.environ.get("MAGPIE_OUT", "").strip()
+    if out_dir_raw:
+        out_root = pathlib.Path(out_dir_raw)
+        if out_root.is_dir():
+            for dp, dns, fns in os.walk(out_root):
+                dns.sort()
+                for fn in sorted(fns):
+                    fp = pathlib.Path(dp) / fn
+                    _add_file(fp.relative_to(out_root).as_posix(), fp)
+
+    globs_raw = os.environ.get("GPUPIE_PULL_GLOBS", "").strip()
+    if globs_raw:
+        try:
+            patterns = json.loads(globs_raw)
+        except Exception:
+            patterns = []
+        cwd = pathlib.Path.cwd().resolve()
+        for pat in patterns:
+            for match in sorted(glob.glob(str(pat), recursive=True)):
+                fp = pathlib.Path(match).resolve()
+                try:
+                    rel = fp.relative_to(cwd).as_posix()
+                except ValueError:
+                    continue
+                _add_file(rel, fp)
+
+    if collected:
+        payload = json.dumps(collected, separators=(",", ":"))
+        sys.stdout.write(f"\\n__GPUPIE_HF_OUTPUTS_B64_BEGIN__{payload}__GPUPIE_HF_OUTPUTS_B64_END__\\n")
+        sys.stdout.flush()
+
+    if rclone_path and os.path.exists(rclone_path):
+        try:
+            os.remove(rclone_path)
+        except OSError:
+            pass
+
+sys.exit(rc)
+""".strip()
 
 HF_JOBS_SKU_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
@@ -485,6 +609,78 @@ def _parse_ps_active_jobs(stdout: str) -> list[str]:
     return active_ids
 
 
+def _hf_gpu_matches(requested_gpu: str | None, sku_gpu: str | None) -> bool:
+    if gpu_matches(requested_gpu, sku_gpu):
+        return True
+    if requested_gpu is not None and sku_gpu is not None:
+        return requested_gpu in _HF_GPU_EQUIV and sku_gpu in _HF_GPU_EQUIV
+    return False
+
+
+def _read_rclone_conf(rclone_config_path: str | Path | None) -> bytes | None:
+    if not rclone_config_path:
+        return None
+    candidate = Path(rclone_config_path).expanduser()
+    if not candidate.is_file():
+        return None
+    try:
+        data = candidate.read_bytes()
+    except OSError:
+        return None
+    return data if data else None
+
+
+def _safe_rel_output_path(raw: str) -> str | None:
+    cleaned = str(raw).strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/"):
+        return None
+    parts = Path(cleaned).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    return Path(*parts).as_posix()
+
+
+def _extract_inline_outputs_from_logs(log_text: str) -> dict[str, bytes]:
+    if not log_text:
+        return {}
+    begin_idx = log_text.rfind(HF_JOBS_OUTPUT_MARKER_BEGIN)
+    if begin_idx < 0:
+        return {}
+    payload_start = begin_idx + len(HF_JOBS_OUTPUT_MARKER_BEGIN)
+    end_idx = log_text.find(HF_JOBS_OUTPUT_MARKER_END, payload_start)
+    if end_idx < 0:
+        return {}
+    raw_json = log_text[payload_start:end_idx].strip()
+    if not raw_json:
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+
+    extracted: dict[str, bytes] = {}
+    total_bytes = 0
+    for raw_rel, b64_val in parsed.items():
+        if not isinstance(b64_val, str):
+            continue
+        safe_rel = _safe_rel_output_path(str(raw_rel))
+        if not safe_rel or safe_rel in extracted:
+            continue
+        try:
+            content = base64.b64decode(b64_val.encode("ascii"), validate=True)
+        except Exception:
+            continue
+        if len(content) > HF_JOBS_MAX_INLINE_OUTPUT_FILE_BYTES:
+            continue
+        if total_bytes + len(content) > HF_JOBS_MAX_INLINE_OUTPUT_TOTAL_BYTES:
+            continue
+        extracted[safe_rel] = content
+        total_bytes += len(content)
+    return extracted
+
+
 @dataclass
 class _TrackedRun:
     handle: Handle
@@ -492,6 +688,8 @@ class _TrackedRun:
     setup_sec: int
     log_tail: str = ""
     outputs: dict[str, bytes] = field(default_factory=dict)
+    rclone_out_remote: str | None = None
+    rclone_config_path: str | None = None
     reconciled: bool = False
     active: bool = True
 
@@ -509,6 +707,8 @@ class HFJobsProvider:
         namespace: str | None = None,
         token_path: str | Path = DEFAULT_HF_TOKEN_PATH,
         cli_bin: str = "hf",
+        rclone_bin: str = "rclone",
+        rclone_config_path: str | Path | None = None,
         runner: CommandRunner | None = None,
     ) -> None:
         self.pool_name = pool_name
@@ -521,6 +721,8 @@ class HFJobsProvider:
         self.namespace = namespace
         self.token_path = Path(token_path)
         self.cli_bin = cli_bin
+        self.rclone_bin = rclone_bin
+        self.rclone_config_path = rclone_config_path
         self.runner: CommandRunner = runner if runner is not None else SubprocessCommandRunner()
         self._lock = threading.Lock()
         self._runs: dict[str, _TrackedRun] = {}
@@ -616,6 +818,78 @@ class HFJobsProvider:
             }
         )
 
+        skip_code_bundle = bool(
+            spec.extra.get("skip_code_bundle") or spec.code.extra.get("skip_code_bundle")
+        )
+        code_staged = False
+        code_uri = (spec.code.uri or "").strip()
+        if not skip_code_bundle and code_uri:
+            code_path = Path(code_uri).expanduser()
+            if code_path.is_dir():
+                raw_extra_packages = spec.code.extra.get("extra_packages")
+                extra_packages = (
+                    raw_extra_packages if isinstance(raw_extra_packages, Mapping) else None
+                )
+                raw_include_paths = spec.code.extra.get("include_paths")
+                include_paths = (
+                    list(raw_include_paths)
+                    if isinstance(raw_include_paths, (list, tuple))
+                    else None
+                )
+                raw_exclude_dirs = spec.code.extra.get("exclude_dirs")
+                extra_exclude_dirs = (
+                    list(raw_exclude_dirs)
+                    if isinstance(raw_exclude_dirs, (list, tuple))
+                    else None
+                )
+                raw_exclude_globs = spec.code.extra.get("exclude_globs")
+                exclude_globs = (
+                    list(raw_exclude_globs)
+                    if isinstance(raw_exclude_globs, (list, tuple))
+                    else None
+                )
+                bundle_bytes = pack_workspace_bundle(
+                    code_path,
+                    extra_packages=extra_packages,
+                    include_paths=include_paths,
+                    extra_exclude_dirs=extra_exclude_dirs,
+                    exclude_globs=exclude_globs,
+                )
+                env_vars["GPUPIE_CODE_BUNDLE_B64"] = base64.b64encode(bundle_bytes).decode("ascii")
+                env_vars["GPUPIE_CODE_DIR"] = str(
+                    spec.extra.get("magpie_code_dir") or HF_JOBS_REMOTE_CODE_DIR
+                )
+                code_staged = True
+
+        rclone_override = (
+            spec.extra.get("rclone_config_path")
+            or spec.extra.get("rclone_config")
+            or spec.extra.get("rclone_conf_path")
+        )
+        rclone_path = rclone_override if rclone_override is not None else self.rclone_config_path
+        rclone_bytes: bytes | None = None
+        raw_rclone_conf = spec.extra.get("rclone_conf")
+        if isinstance(raw_rclone_conf, bytes) and raw_rclone_conf:
+            rclone_bytes = raw_rclone_conf
+        elif isinstance(raw_rclone_conf, str) and raw_rclone_conf:
+            rclone_bytes = raw_rclone_conf.encode("utf-8")
+        else:
+            rclone_bytes = _read_rclone_conf(rclone_path)
+
+        rclone_staged = False
+        if rclone_bytes:
+            env_vars["GPUPIE_RCLONE_CONF_B64"] = base64.b64encode(rclone_bytes).decode("ascii")
+            env_vars["GPUPIE_RCLONE_CONF_PATH"] = HF_JOBS_REMOTE_RCLONE_CONF
+            rclone_staged = True
+
+        pull_globs = [str(g) for g in (spec.extra.get("pull_globs") or []) if str(g).strip()]
+        if pull_globs:
+            env_vars["GPUPIE_PULL_GLOBS"] = json.dumps(pull_globs, separators=(",", ":"))
+
+        rclone_out_remote = str(spec.extra.get("rclone_out_remote") or "").strip() or None
+        if rclone_out_remote:
+            env_vars["GPUPIE_RCLONE_OUT_REMOTE"] = rclone_out_remote
+
         image = str(spec.env.extra.get("image") or spec.extra.get("image") or self.default_image)
         cmd: list[str] = [
             self.cli_bin,
@@ -632,6 +906,8 @@ class HFJobsProvider:
         for key, value in env_vars.items():
             cmd.extend(["--env", f"{key}={value}"])
         cmd.append(image)
+        if code_staged or rclone_staged or pull_globs or not spec.extra.get("raw_entry"):
+            cmd.extend(["python3", "-c", _HF_JOB_WRAPPER_PY])
         cmd.extend(list(spec.entry))
 
         result = self.runner.run(cmd, env={"HF_TOKEN": token}, timeout_sec=60.0)
@@ -649,6 +925,17 @@ class HFJobsProvider:
                 provider_signal="transient_parse_error",
             )
 
+        handle_extra: dict[str, Any] = {
+            "flavor": flavor,
+            "timeout_minutes": timeout_minutes,
+            "image": image,
+            "hourly_rate_usd": sku_spec.units_per_hour,
+            "code_staged": code_staged,
+            "rclone_staged": rclone_staged,
+        }
+        if rclone_out_remote:
+            handle_extra["rclone_out_remote"] = rclone_out_remote
+
         handle = Handle(
             provider=self.name,
             sku=sku_spec.sku,
@@ -657,18 +944,15 @@ class HFJobsProvider:
             attempt=attempt,
             remote_id=remote_id,
             started_at=utc_now(),
-            extra={
-                "flavor": flavor,
-                "timeout_minutes": timeout_minutes,
-                "image": image,
-                "hourly_rate_usd": sku_spec.units_per_hour,
-            },
+            extra=handle_extra,
         )
         with self._lock:
             self._runs[remote_id] = _TrackedRun(
                 handle=handle,
                 hourly_rate_usd=sku_spec.units_per_hour,
                 setup_sec=sku_spec.setup_sec,
+                rclone_out_remote=rclone_out_remote,
+                rclone_config_path=str(Path(rclone_path).expanduser()) if rclone_path else None,
             )
         return handle
 
@@ -787,24 +1071,83 @@ class HFJobsProvider:
         with self._lock:
             tracked = self._runs.get(h.remote_id)
             outputs = dict(tracked.outputs) if tracked is not None else {}
+            rclone_out_remote = (
+                tracked.rclone_out_remote
+                if tracked is not None and tracked.rclone_out_remote
+                else (str(h.extra.get("rclone_out_remote") or "").strip() or None)
+            )
+            rclone_config_path = (
+                tracked.rclone_config_path
+                if tracked is not None and tracked.rclone_config_path
+                else (str(Path(self.rclone_config_path).expanduser()) if self.rclone_config_path else None)
+            )
+            cached_logs = tracked.log_tail if tracked is not None else ""
 
         dest_dir = Path(dest).expanduser()
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_resolved = dest_dir.resolve()
-        written: list[str] = []
+        written_set: set[str] = set()
+
+        if rclone_out_remote:
+            rclone_env = {"RCLONE_CONFIG": rclone_config_path} if rclone_config_path else None
+            pull_res = self.runner.run(
+                [self.rclone_bin, "copy", rclone_out_remote, str(dest_resolved)],
+                env=rclone_env,
+                timeout_sec=300.0,
+            )
+            if pull_res.returncode == 0:
+                for dp, dns, fns in os.walk(dest_resolved):
+                    dns.sort()
+                    for fn in sorted(fns):
+                        fp = Path(dp) / fn
+                        if fp.is_symlink() or not fp.is_file():
+                            continue
+                        try:
+                            rel = fp.resolve().relative_to(dest_resolved).as_posix()
+                        except ValueError:
+                            continue
+                        written_set.add(rel)
+
+        if not outputs:
+            raw_logs = cached_logs
+            if not raw_logs or HF_JOBS_OUTPUT_MARKER_BEGIN not in raw_logs:
+                token = resolve_hf_token(token_path=self.token_path)
+                if token:
+                    log_res = self.runner.run(
+                        [self.cli_bin, "jobs", "logs", h.remote_id],
+                        env={"HF_TOKEN": token},
+                        timeout_sec=30.0,
+                    )
+                    if log_res.returncode == 0 and log_res.stdout:
+                        raw_logs = log_res.stdout
+                        with self._lock:
+                            t = self._runs.get(h.remote_id)
+                            if t is not None:
+                                t.log_tail = raw_logs
+            inline_outputs = _extract_inline_outputs_from_logs(raw_logs)
+            if inline_outputs:
+                outputs.update(inline_outputs)
+                with self._lock:
+                    t = self._runs.get(h.remote_id)
+                    if t is not None:
+                        t.outputs.update(inline_outputs)
+
         for rel_path in sorted(outputs):
             content = outputs[rel_path]
             if not isinstance(content, (bytes, bytearray)):
                 continue
-            target = (dest_dir / rel_path).resolve()
+            safe_rel = _safe_rel_output_path(rel_path)
+            if not safe_rel:
+                continue
+            target = (dest_resolved / safe_rel).resolve()
             try:
                 target.relative_to(dest_resolved)
             except ValueError:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(bytes(content))
-            written.append(rel_path)
-        return written
+            written_set.add(safe_rel)
+        return sorted(written_set)
 
     def cancel(self, h: Handle) -> None:
         token = self._require_token()
@@ -862,7 +1205,7 @@ class HFJobsProvider:
         state: QuotaState,
         now: datetime,
     ) -> Quote | Reject:
-        if not gpu_matches(spec.resources.gpu, sku.gpu):
+        if not _hf_gpu_matches(spec.resources.gpu, sku.gpu):
             return Reject(
                 provider=self.name,
                 sku=sku.sku,
@@ -1028,7 +1371,7 @@ class HFJobsProvider:
 
         matching: list[SkuSpec] = []
         for sku in caps.skus:
-            if not gpu_matches(spec.resources.gpu, sku.gpu):
+            if not _hf_gpu_matches(spec.resources.gpu, sku.gpu):
                 continue
             if sku.vram_gb < spec.resources.min_vram_gb:
                 continue

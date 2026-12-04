@@ -10,7 +10,12 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
-from gpupie.bundle import pack_workspace_bundle
+from gpupie.bundle import (
+    BUNDLE_CACHE_MAX_ENTRIES,
+    clear_bundle_cache,
+    get_bundle_cache_stats,
+    pack_workspace_bundle,
+)
 from gpupie.classifier import classify_failure
 from gpupie.ledger import Ledger
 from gpupie.models import (
@@ -385,3 +390,61 @@ def test_colab_not_found_on_dead_runtime_preempts_and_fails_over_to_modal(tmp_pa
     assert res.attempts[1].provider == "modal"
     assert res.attempts[1].sku == "modal-l4"
     assert (tmp_path / "final_out" / "results" / "runs" / "exp.json").exists()
+
+
+def test_bundle_cache_hit_invalidation_and_clear(tmp_path: Path) -> None:
+    clear_bundle_cache()
+    repo = tmp_path / "cached_repo"
+    repo.mkdir()
+    train_py = repo / "train.py"
+    cfg_json = repo / "cfg.json"
+    train_py.write_text("print('v1')\n", encoding="utf-8")
+    cfg_json.write_text('{"lr": 0.01}\n', encoding="utf-8")
+
+    first = pack_workspace_bundle(repo)
+    stats1 = get_bundle_cache_stats()
+    assert stats1.hits == 0
+    assert stats1.misses == 1
+    assert stats1.entries == 1
+
+    second = pack_workspace_bundle(repo)
+    stats2 = get_bundle_cache_stats()
+    assert second is first
+    assert stats2.hits == 1
+    assert stats2.misses == 1
+    assert stats2.entries == 1
+
+    train_py.write_text("print('v2')\n", encoding="utf-8")
+    third = pack_workspace_bundle(repo)
+    stats3 = get_bundle_cache_stats()
+    assert third != first
+    assert stats3.hits == 1
+    assert stats3.misses == 2
+    assert stats3.entries == 2
+    with tarfile.open(fileobj=io.BytesIO(third), mode="r:gz") as tf:
+        extracted = tf.extractfile("train.py")
+        assert extracted is not None
+        assert extracted.read().decode("utf-8") == "print('v2')\n"
+
+    filtered = pack_workspace_bundle(repo, exclude_globs=["*.json"])
+    with tarfile.open(fileobj=io.BytesIO(filtered), mode="r:gz") as tf:
+        names = set(tf.getnames())
+    assert "train.py" in names
+    assert "cfg.json" not in names
+
+    clear_bundle_cache()
+    cleared = get_bundle_cache_stats()
+    assert cleared.hits == 0
+    assert cleared.misses == 0
+    assert cleared.entries == 0
+    assert cleared.max_entries == BUNDLE_CACHE_MAX_ENTRIES
+
+    for idx in range(BUNDLE_CACHE_MAX_ENTRIES + 3):
+        sub = tmp_path / f"lru_{idx}"
+        sub.mkdir()
+        (sub / "main.py").write_text(f"x = {idx}\n", encoding="utf-8")
+        pack_workspace_bundle(sub)
+
+    bounded = get_bundle_cache_stats()
+    assert bounded.entries == BUNDLE_CACHE_MAX_ENTRIES
+    clear_bundle_cache()
