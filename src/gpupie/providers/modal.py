@@ -1,0 +1,1218 @@
+from __future__ import annotations
+
+import io
+import os
+import shutil
+import subprocess
+import tarfile
+import threading
+import time
+import tomllib
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+from uuid import uuid4
+
+from gpupie.models import (
+    AttemptState,
+    AttemptStatus,
+    Handle,
+    JobSpec,
+    Lease,
+    ProviderCaps,
+    QuotaState,
+    Quote,
+    Reject,
+    RejectReason,
+    SkuSpec,
+    StoreURI,
+    UsageEvent,
+    utc_now,
+)
+from gpupie.router import compute_shadow_rate, gpu_matches
+
+MODAL_POOL_NAME = "modal-free"
+MODAL_APP_NAME = "gpupie-modal-runner"
+MODAL_PYTHON_VERSION = "3.12"
+MODAL_MAX_RUNTIME_MINUTES = 1440
+MODAL_MAX_TIMEOUT_SEC = 86400
+MODAL_MIN_TIMEOUT_SEC = 300
+MODAL_TIMEOUT_GRACE_SEC = 60
+MODAL_STARTUP_TIMEOUT_SEC = 300
+MODAL_DEFAULT_SETUP_SEC = 30
+MODAL_DEFAULT_MAX_SLOTS = 4
+MODAL_DEFAULT_CPU_CORES = 4.0
+MODAL_DEFAULT_MEMORY_MB = 16384
+MODAL_MAX_BUNDLE_FILE_BYTES = 512 * 1024
+MODAL_MAX_INPUT_FILE_BYTES = 4 * 1024 * 1024
+MODAL_MAX_OUTPUT_FILE_BYTES = 4 * 1024 * 1024
+MODAL_MAX_TOTAL_OUTPUT_BYTES = 16 * 1024 * 1024
+MODAL_LOG_TAIL_CHARS = 32768
+MODAL_REMOTE_WORK_ROOT = "/tmp/gpupie_modal_job"
+MODAL_REMOTE_RCLONE_CONF = "/tmp/.gpupie_modal_rclone.conf"
+DEFAULT_MODAL_ENV_PATH = Path("/etc/qstrategy/notify.env")
+DEFAULT_MODAL_TOML_PATH = Path.home() / ".modal.toml"
+
+MODAL_SKU_GPU_MAP: dict[str, str | None] = {
+    "modal-cpu": None,
+    "modal-l4": "L4",
+    "modal-a100-80": "A100-80GB",
+}
+
+MODAL_BASE_GPU_RATES_USD_PER_HOUR: dict[str, float] = {
+    "modal-cpu": 0.00,
+    "modal-l4": 0.74,
+    "modal-a100-80": 2.69,
+}
+
+MODAL_CPU_RAM_OVERHEAD_USD_PER_HOUR: dict[str, float] = {
+    "modal-cpu": 0.25,
+    "modal-l4": 0.21,
+    "modal-a100-80": 0.26,
+}
+
+MODAL_DEFAULT_RATES_USD_PER_HOUR: dict[str, float] = {
+    sku: round(MODAL_BASE_GPU_RATES_USD_PER_HOUR[sku] + MODAL_CPU_RAM_OVERHEAD_USD_PER_HOUR[sku], 4)
+    for sku in MODAL_SKU_GPU_MAP
+}
+
+MODAL_EXTRA_CPU_USD_PER_CORE_HOUR = 0.0472
+MODAL_EXTRA_RAM_USD_PER_GB_HOUR = 0.0080
+
+MODAL_DEFAULT_PIP_PACKAGES: tuple[str, ...] = (
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "scipy",
+    "scikit-learn",
+    "torch",
+)
+
+EXCLUDE_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        "dist",
+        "build",
+    }
+)
+
+EXCLUDE_FILE_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".parquet",
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".safetensors",
+        ".onnx",
+        ".bin",
+        ".pkl",
+        ".pickle",
+        ".h5",
+        ".hdf5",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".xz",
+        ".zst",
+        ".mp4",
+        ".mov",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".pdf",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+    }
+)
+
+_URGENCY_ALPHA = {
+    "batch": 0.0001,
+    "interactive": 0.001,
+}
+
+_IMAGE_CACHE: dict[tuple[str, tuple[str, ...]], Any] = {}
+
+
+class ModalProviderError(RuntimeError):
+    def __init__(self, message: str, provider_signal: str) -> None:
+        super().__init__(message)
+        self.provider_signal = provider_signal
+
+
+class CodeBundleError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class ModalLaunchRequest:
+    job_id: str
+    attempt: int
+    sku: str
+    gpu: str | None
+    cpu_cores: float
+    memory_mb: int
+    timeout_sec: int
+    startup_timeout_sec: int
+    code_bundle: bytes
+    entry: list[str]
+    env: dict[str, str]
+    inputs: dict[str, bytes] = field(default_factory=dict)
+    packages: tuple[str, ...] = MODAL_DEFAULT_PIP_PACKAGES
+    rclone_conf: bytes | None = None
+    app_name: str = MODAL_APP_NAME
+    keep_warm: int = 0
+    min_containers: int = 0
+
+
+@dataclass
+class ModalPollResult:
+    state: AttemptState
+    exit_code: int | None = None
+    provider_signal: str | None = None
+    elapsed_sec: float = 0.0
+    message: str = ""
+    log_tail: str = ""
+    outputs: dict[str, bytes] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class ModalBackend(Protocol):
+    def submit(self, request: ModalLaunchRequest) -> str: ...
+
+    def poll(self, remote_id: str) -> ModalPollResult: ...
+
+    def cancel(self, remote_id: str) -> None: ...
+
+    def list_active(self) -> list[str]: ...
+
+
+def compute_modal_timeout_sec(max_minutes: int) -> int:
+    requested = int(max_minutes) * 60 + MODAL_TIMEOUT_GRACE_SEC
+    return min(MODAL_MAX_TIMEOUT_SEC, max(MODAL_MIN_TIMEOUT_SEC, requested))
+
+
+def compute_pessimistic_rate_usd_per_hour(
+    sku: str,
+    *,
+    cpu_cores: float = MODAL_DEFAULT_CPU_CORES,
+    mem_gb: float = MODAL_DEFAULT_MEMORY_MB / 1024.0,
+    rate_overrides: dict[str, float] | None = None,
+) -> float:
+    if rate_overrides and sku in rate_overrides:
+        base_rate = float(rate_overrides[sku])
+    elif sku in MODAL_DEFAULT_RATES_USD_PER_HOUR:
+        base_rate = MODAL_DEFAULT_RATES_USD_PER_HOUR[sku]
+    else:
+        raise ValueError(f"Unknown Modal SKU: {sku}")
+
+    extra_cpu = max(0.0, float(cpu_cores) - MODAL_DEFAULT_CPU_CORES)
+    extra_ram = max(0.0, float(mem_gb) - (MODAL_DEFAULT_MEMORY_MB / 1024.0))
+    extra_rate = extra_cpu * MODAL_EXTRA_CPU_USD_PER_CORE_HOUR + extra_ram * MODAL_EXTRA_RAM_USD_PER_GB_HOUR
+    return round(base_rate + extra_rate, 6)
+
+
+def compute_pessimistic_cost_usd(
+    elapsed_sec: float,
+    hourly_rate_usd: float,
+    *,
+    overhead_sec: float = 0.0,
+) -> float:
+    billable_sec = max(0.0, float(elapsed_sec)) + max(0.0, float(overhead_sec))
+    return round((billable_sec / 3600.0) * float(hourly_rate_usd), 6)
+
+
+def _read_env_file(env_path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    try:
+        if not env_path.is_file():
+            return env
+        raw_text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return env
+    for raw in raw_text.splitlines():
+        line = raw.strip()
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key:
+            env[key] = value.strip().strip('"').strip("'")
+    return env
+
+
+def _read_modal_toml_credentials(toml_path: Path) -> tuple[str, str] | None:
+    try:
+        if not toml_path.is_file():
+            return None
+        parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    active_section: dict[str, Any] | None = None
+    for section in parsed.values():
+        if isinstance(section, dict) and section.get("active") is True:
+            active_section = section
+            break
+    if active_section is None:
+        default_section = parsed.get("default")
+        if isinstance(default_section, dict):
+            active_section = default_section
+    if active_section is None:
+        for section in parsed.values():
+            if isinstance(section, dict) and section.get("token_id") and section.get("token_secret"):
+                active_section = section
+                break
+    if active_section is None:
+        return None
+
+    token_id = str(active_section.get("token_id", "")).strip()
+    token_secret = str(active_section.get("token_secret", "")).strip()
+    if token_id and token_secret:
+        return token_id, token_secret
+    return None
+
+
+def resolve_modal_credentials(
+    env_path: Path = DEFAULT_MODAL_ENV_PATH,
+    toml_path: Path = DEFAULT_MODAL_TOML_PATH,
+) -> tuple[str, str] | None:
+    token_id = os.environ.get("MODAL_TOKEN_ID", "").strip()
+    token_secret = os.environ.get("MODAL_TOKEN_SECRET", "").strip()
+    if token_id and token_secret:
+        return token_id, token_secret
+
+    file_env = _read_env_file(Path(env_path))
+    token_id = token_id or file_env.get("MODAL_TOKEN_ID", "").strip()
+    token_secret = token_secret or file_env.get("MODAL_TOKEN_SECRET", "").strip()
+    if token_id and token_secret:
+        return token_id, token_secret
+
+    return _read_modal_toml_credentials(Path(toml_path).expanduser())
+
+
+def pack_code_bundle(
+    root: str | Path,
+    *,
+    max_file_bytes: int = MODAL_MAX_BUNDLE_FILE_BYTES,
+    exclude_dirs: frozenset[str] = EXCLUDE_DIR_NAMES,
+    exclude_suffixes: frozenset[str] = EXCLUDE_FILE_SUFFIXES,
+) -> bytes:
+    root_path = Path(root).expanduser().resolve()
+    if not root_path.exists():
+        raise CodeBundleError(f"Code root does not exist: {root_path}")
+    if not root_path.is_dir():
+        raise CodeBundleError(f"Code root is not a directory: {root_path}")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for dirpath, dirnames, filenames in os.walk(root_path):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in exclude_dirs and not d.endswith(".egg-info")
+            )
+            current_dir = Path(dirpath)
+            for filename in sorted(filenames):
+                file_path = current_dir / filename
+                if file_path.is_symlink():
+                    continue
+                if file_path.suffix.lower() in exclude_suffixes:
+                    continue
+                size = file_path.stat().st_size
+                if size > max_file_bytes:
+                    rel = file_path.relative_to(root_path).as_posix()
+                    raise CodeBundleError(
+                        f"Code bundle file '{rel}' ({size} bytes) exceeds max {max_file_bytes} bytes"
+                    )
+                rel = file_path.relative_to(root_path).as_posix()
+                tf.add(file_path, arcname=rel, recursive=False)
+    return buf.getvalue()
+
+
+def _collect_inline_inputs(spec: JobSpec, max_file_bytes: int = MODAL_MAX_INPUT_FILE_BYTES) -> dict[str, bytes]:
+    collected: dict[str, bytes] = {}
+    for data_ref in spec.inputs:
+        src = Path(data_ref.uri).expanduser()
+        if not src.exists():
+            continue
+        if src.is_file():
+            if src.stat().st_size <= max_file_bytes:
+                collected[data_ref.name] = src.read_bytes()
+        elif src.is_dir():
+            for child in sorted(src.rglob("*")):
+                if child.is_file() and child.stat().st_size <= max_file_bytes:
+                    rel = f"{data_ref.name}/{child.relative_to(src).as_posix()}"
+                    collected[rel] = child.read_bytes()
+    return collected
+
+
+def _read_rclone_conf(rclone_config_path: str | Path | None) -> bytes | None:
+    candidate_raw = (
+        rclone_config_path
+        if rclone_config_path is not None
+        else os.environ.get("RCLONE_CONFIG") or os.path.expanduser("~/.config/rclone/rclone.conf")
+    )
+    if not candidate_raw:
+        return None
+    candidate = Path(candidate_raw).expanduser()
+    try:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate.read_bytes()
+    except OSError:
+        return None
+    return None
+
+
+def modal_container_entry(
+    code_bundle: bytes,
+    entry: list[str],
+    env_vars: dict[str, str],
+    inputs: dict[str, bytes],
+    job_timeout_sec: float,
+    rclone_conf: bytes | None = None,
+    work_root: str = MODAL_REMOTE_WORK_ROOT,
+) -> dict[str, Any]:
+    import io as _io
+    import os as _os
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import tarfile as _tarfile
+    import time as _time
+    from pathlib import Path as _Path
+
+    t0 = _time.monotonic()
+    root = _Path(work_root) / f"{env_vars.get('MAGPIE_JOB_ID', 'job')}-{env_vars.get('MAGPIE_ATTEMPT', '1')}"
+    code_dir = root / "code"
+    in_dir = root / "in"
+    out_dir = root / "out"
+    ckpt_dir = root / "ckpt"
+    conf_path = MODAL_REMOTE_RCLONE_CONF
+
+    _shutil.rmtree(root, ignore_errors=True)
+    for directory in (code_dir, in_dir, out_dir, ckpt_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    with _tarfile.open(fileobj=_io.BytesIO(code_bundle), mode="r:gz") as tf:
+        tf.extractall(code_dir, filter="data")
+
+    in_resolved = in_dir.resolve()
+    for rel_name, raw_bytes in inputs.items():
+        target = (in_dir / rel_name).resolve()
+        try:
+            target.relative_to(in_resolved)
+        except ValueError:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw_bytes)
+
+    env = dict(_os.environ)
+    env.update(env_vars)
+    env["MAGPIE_IN"] = str(in_dir)
+    env["MAGPIE_OUT"] = str(out_dir)
+    env["MAGPIE_CKPT"] = str(ckpt_dir)
+
+    exec_status = "FAILED"
+    returncode = 1
+    combined_log = ""
+    provider_signal: str | None = None
+    error: str | None = None
+    output_files: dict[str, bytes] = {}
+
+    try:
+        if rclone_conf:
+            fd = _os.open(conf_path, _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
+            with _os.fdopen(fd, "wb") as fh:
+                fh.write(rclone_conf)
+            _os.chmod(conf_path, 0o600)
+            env["RCLONE_CONFIG"] = conf_path
+
+        try:
+            proc = _subprocess.run(
+                list(entry),
+                cwd=str(code_dir),
+                env=env,
+                stdout=_subprocess.PIPE,
+                stderr=_subprocess.STDOUT,
+                text=True,
+                timeout=job_timeout_sec,
+            )
+            returncode = proc.returncode
+            combined_log = proc.stdout or ""
+            exec_status = "OK" if returncode == 0 else "FAILED"
+        except _subprocess.TimeoutExpired as exc:
+            exec_status = "TIMEOUT"
+            returncode = 124
+            provider_signal = "deadline_timeout"
+            raw_out = exc.stdout
+            if isinstance(raw_out, bytes):
+                combined_log = raw_out.decode("utf-8", "replace")
+            else:
+                combined_log = raw_out or ""
+            error = f"Modal job timed out after {job_timeout_sec:.0f}s"
+
+        total_bytes = 0
+        for item in sorted(out_dir.rglob("*")):
+            if not item.is_file() or item.is_symlink():
+                continue
+            size = item.stat().st_size
+            if size > MODAL_MAX_OUTPUT_FILE_BYTES:
+                continue
+            if total_bytes + size > MODAL_MAX_TOTAL_OUTPUT_BYTES:
+                break
+            rel = item.relative_to(out_dir).as_posix()
+            output_files[rel] = item.read_bytes()
+            total_bytes += size
+    finally:
+        if rclone_conf:
+            try:
+                _os.remove(conf_path)
+            except FileNotFoundError:
+                pass
+
+    elapsed_sec = round(max(0.0, _time.monotonic() - t0), 3)
+    payload: dict[str, Any] = {
+        "exec_status": exec_status,
+        "returncode": returncode,
+        "log_tail": combined_log[-MODAL_LOG_TAIL_CHARS:],
+        "files": output_files,
+        "elapsed_sec": elapsed_sec,
+    }
+    if provider_signal:
+        payload["provider_signal"] = provider_signal
+    if error:
+        payload["error"] = error
+    return payload
+
+
+def _modal_image(modal_mod: Any, packages: tuple[str, ...]) -> Any:
+    cache_key = (MODAL_PYTHON_VERSION, packages)
+    image = _IMAGE_CACHE.get(cache_key)
+    if image is None:
+        image = modal_mod.Image.debian_slim(python_version=MODAL_PYTHON_VERSION).apt_install("rclone")
+        if packages:
+            image = image.pip_install(*packages)
+        _IMAGE_CACHE[cache_key] = image
+    return image
+
+
+def _classify_modal_exception_signal(exc: Exception) -> str:
+    name = type(exc).__name__.lower()
+    text = f"{name}: {exc}".lower()
+    if any(tok in text for tok in ("auth", "401", "403", "unauthorized", "unauthenticated", "forbidden", "token")):
+        return f"auth_{name}"
+    if any(tok in text for tok in ("quota", "billing", "insufficient", "limit", "spending")):
+        return f"quota_{name}"
+    if any(tok in text for tok in ("timeout", "deadline")):
+        return f"deadline_{name}"
+    if any(tok in text for tok in ("capacity", "unavailable", "resource_exhausted")):
+        return f"capacity_{name}"
+    return f"transient_{name}"
+
+
+@dataclass
+class _SdkRunState:
+    remote_id: str
+    started_monotonic: float
+    result: ModalPollResult = field(default_factory=lambda: ModalPollResult(state=AttemptState.PENDING))
+    call_obj: Any = None
+    cancelled: bool = False
+
+
+class SdkModalBackend:
+    def __init__(
+        self,
+        *,
+        env_path: Path = DEFAULT_MODAL_ENV_PATH,
+        toml_path: Path = DEFAULT_MODAL_TOML_PATH,
+    ) -> None:
+        self.env_path = Path(env_path)
+        self.toml_path = Path(toml_path)
+        self._lock = threading.Lock()
+        self._runs: dict[str, _SdkRunState] = {}
+
+    def _import_modal(self) -> Any:
+        try:
+            import modal
+        except ImportError as exc:
+            raise ModalProviderError(
+                "modal Python SDK is not installed",
+                provider_signal="transient_modal_sdk_missing",
+            ) from exc
+        return modal
+
+    def _resolve_credentials(self) -> tuple[str, str]:
+        creds = resolve_modal_credentials(env_path=self.env_path, toml_path=self.toml_path)
+        if creds is None:
+            raise ModalProviderError(
+                "Modal credentials not found in MODAL_TOKEN_ID/MODAL_TOKEN_SECRET, env file, or ~/.modal.toml",
+                provider_signal="auth_missing_credentials",
+            )
+        return creds
+
+    def submit(self, request: ModalLaunchRequest) -> str:
+        credentials = self._resolve_credentials()
+        modal_mod = self._import_modal()
+
+        remote_id = f"modal-{request.job_id}-{request.attempt}-{uuid4().hex[:8]}"
+        run_state = _SdkRunState(
+            remote_id=remote_id,
+            started_monotonic=time.monotonic(),
+            result=ModalPollResult(state=AttemptState.RUNNING),
+        )
+        with self._lock:
+            self._runs[remote_id] = run_state
+
+        def _worker() -> None:
+            try:
+                app = modal_mod.App(request.app_name)
+                fn_kwargs: dict[str, Any] = {
+                    "image": _modal_image(modal_mod, request.packages),
+                    "timeout": int(request.timeout_sec),
+                    "startup_timeout": int(request.startup_timeout_sec),
+                    "cpu": float(request.cpu_cores),
+                    "memory": int(request.memory_mb),
+                }
+                if request.gpu is not None:
+                    fn_kwargs["gpu"] = request.gpu
+
+                remote_fn = app.function(**fn_kwargs)(modal_container_entry)
+                client = modal_mod.Client.from_credentials(*credentials)
+                job_timeout = float(
+                    max(MODAL_TIMEOUT_GRACE_SEC, int(request.timeout_sec) - MODAL_TIMEOUT_GRACE_SEC)
+                )
+                with app.run(client=client):
+                    call = remote_fn.spawn(
+                        request.code_bundle,
+                        list(request.entry),
+                        dict(request.env),
+                        dict(request.inputs),
+                        job_timeout,
+                        request.rclone_conf,
+                    )
+                    with self._lock:
+                        run_state.call_obj = call
+                        if run_state.cancelled:
+                            try:
+                                call.cancel()
+                            except Exception:
+                                pass
+                            run_state.result = ModalPollResult(
+                                state=AttemptState.CANCELLED,
+                                elapsed_sec=max(0.0, time.monotonic() - run_state.started_monotonic),
+                                message="cancelled",
+                            )
+                            return
+
+                    payload = call.get()
+                elapsed = max(0.0, time.monotonic() - run_state.started_monotonic)
+                if not isinstance(payload, dict):
+                    payload = {}
+                exec_status = str(payload.get("exec_status") or "FAILED")
+                rc = int(payload.get("returncode", 0 if exec_status == "OK" else 1))
+                log_tail = str(payload.get("log_tail") or "")
+                outputs = payload.get("files") if isinstance(payload.get("files"), dict) else {}
+                signal = payload.get("provider_signal")
+                error_msg = str(payload.get("error") or "")
+
+                with self._lock:
+                    if run_state.cancelled:
+                        run_state.result = ModalPollResult(
+                            state=AttemptState.CANCELLED,
+                            elapsed_sec=elapsed,
+                            log_tail=log_tail,
+                            message="cancelled",
+                        )
+                        return
+                    state = AttemptState.SUCCEEDED if exec_status == "OK" and rc == 0 else AttemptState.FAILED
+                    run_state.result = ModalPollResult(
+                        state=state,
+                        exit_code=rc,
+                        provider_signal=str(signal) if signal else None,
+                        elapsed_sec=float(payload.get("elapsed_sec") or elapsed),
+                        message=error_msg,
+                        log_tail=log_tail,
+                        outputs=outputs,
+                    )
+            except Exception as exc:
+                elapsed = max(0.0, time.monotonic() - run_state.started_monotonic)
+                signal = _classify_modal_exception_signal(exc)
+                with self._lock:
+                    if run_state.cancelled:
+                        run_state.result = ModalPollResult(
+                            state=AttemptState.CANCELLED,
+                            elapsed_sec=elapsed,
+                            message="cancelled",
+                        )
+                    else:
+                        run_state.result = ModalPollResult(
+                            state=AttemptState.FAILED,
+                            exit_code=124 if "deadline" in signal else None,
+                            provider_signal=signal,
+                            elapsed_sec=elapsed,
+                            message=f"{type(exc).__name__}: {exc}",
+                            log_tail=f"{type(exc).__name__}: {exc}",
+                        )
+
+        thread = threading.Thread(target=_worker, daemon=True, name=f"gpupie-modal-{remote_id}")
+        thread.start()
+        return remote_id
+
+    def poll(self, remote_id: str) -> ModalPollResult:
+        with self._lock:
+            run_state = self._runs.get(remote_id)
+            if run_state is None:
+                return ModalPollResult(
+                    state=AttemptState.FAILED,
+                    exit_code=None,
+                    provider_signal="transient_handle_lost",
+                    message=f"unknown modal remote_id: {remote_id}",
+                )
+            if run_state.result.state in (AttemptState.PENDING, AttemptState.RUNNING):
+                return ModalPollResult(
+                    state=run_state.result.state,
+                    elapsed_sec=max(0.0, time.monotonic() - run_state.started_monotonic),
+                    log_tail=run_state.result.log_tail,
+                )
+            return run_state.result
+
+    def cancel(self, remote_id: str) -> None:
+        with self._lock:
+            run_state = self._runs.get(remote_id)
+            if run_state is None:
+                return
+            run_state.cancelled = True
+            call_obj = run_state.call_obj
+            run_state.result = ModalPollResult(
+                state=AttemptState.CANCELLED,
+                elapsed_sec=max(0.0, time.monotonic() - run_state.started_monotonic),
+                log_tail=run_state.result.log_tail,
+                message="cancelled",
+            )
+        if call_obj is not None and hasattr(call_obj, "cancel"):
+            try:
+                call_obj.cancel()
+            except Exception:
+                pass
+
+    def list_active(self) -> list[str]:
+        with self._lock:
+            return [
+                rid
+                for rid, state in self._runs.items()
+                if state.result.state in (AttemptState.PENDING, AttemptState.RUNNING)
+            ]
+
+
+@dataclass
+class _TrackedRun:
+    handle: Handle
+    hourly_rate_usd: float
+    setup_sec: int
+    log_tail: str = ""
+    outputs: dict[str, bytes] = field(default_factory=dict)
+    reconciled: bool = False
+    active: bool = True
+
+
+class ModalProvider:
+    name = "modal"
+
+    def __init__(
+        self,
+        *,
+        pool_name: str = MODAL_POOL_NAME,
+        max_slots: int = MODAL_DEFAULT_MAX_SLOTS,
+        rates_usd_per_hour: dict[str, float] | None = None,
+        app_name: str = MODAL_APP_NAME,
+        env_path: str | Path = DEFAULT_MODAL_ENV_PATH,
+        toml_path: str | Path = DEFAULT_MODAL_TOML_PATH,
+        rclone_config_path: str | Path | None = None,
+        backend: ModalBackend | None = None,
+    ) -> None:
+        self.pool_name = pool_name
+        self.max_slots = max_slots
+        self.rates_usd_per_hour = dict(MODAL_DEFAULT_RATES_USD_PER_HOUR)
+        if rates_usd_per_hour:
+            for sku, rate in rates_usd_per_hour.items():
+                self.rates_usd_per_hour[sku] = float(rate)
+        self.app_name = app_name
+        self.rclone_config_path = rclone_config_path
+        self.backend: ModalBackend = (
+            backend
+            if backend is not None
+            else SdkModalBackend(env_path=Path(env_path), toml_path=Path(toml_path))
+        )
+        self._lock = threading.Lock()
+        self._runs: dict[str, _TrackedRun] = {}
+        self._pending_usage: list[UsageEvent] = []
+
+    def capabilities(self) -> ProviderCaps:
+        return ProviderCaps(
+            provider=self.name,
+            trust_class="private",
+            max_slots=self.max_slots,
+            skus=[
+                SkuSpec(
+                    sku="modal-cpu",
+                    pool=self.pool_name,
+                    gpu="none",
+                    vram_gb=0,
+                    gpus=1,
+                    max_runtime_minutes=MODAL_MAX_RUNTIME_MINUTES,
+                    units_per_hour=self.rates_usd_per_hour["modal-cpu"],
+                    setup_sec=MODAL_DEFAULT_SETUP_SEC,
+                    speed_factor=1.0,
+                    extra={"base_gpu_rate_usd_per_hour": MODAL_BASE_GPU_RATES_USD_PER_HOUR["modal-cpu"]},
+                ),
+                SkuSpec(
+                    sku="modal-l4",
+                    pool=self.pool_name,
+                    gpu="l4",
+                    vram_gb=24,
+                    gpus=1,
+                    max_runtime_minutes=MODAL_MAX_RUNTIME_MINUTES,
+                    units_per_hour=self.rates_usd_per_hour["modal-l4"],
+                    setup_sec=MODAL_DEFAULT_SETUP_SEC,
+                    speed_factor=1.0,
+                    extra={"base_gpu_rate_usd_per_hour": MODAL_BASE_GPU_RATES_USD_PER_HOUR["modal-l4"]},
+                ),
+                SkuSpec(
+                    sku="modal-a100-80",
+                    pool=self.pool_name,
+                    gpu="a100-80",
+                    vram_gb=80,
+                    gpus=1,
+                    max_runtime_minutes=MODAL_MAX_RUNTIME_MINUTES,
+                    units_per_hour=self.rates_usd_per_hour["modal-a100-80"],
+                    setup_sec=MODAL_DEFAULT_SETUP_SEC,
+                    speed_factor=2.5,
+                    extra={"base_gpu_rate_usd_per_hour": MODAL_BASE_GPU_RATES_USD_PER_HOUR["modal-a100-80"]},
+                ),
+            ],
+            supports_checkpoint=True,
+        )
+
+    def quote(self, spec: JobSpec, state: QuotaState, now: datetime | None = None) -> Quote | Reject:
+        ts = now or utc_now()
+        if self.name in state.circuit_broken:
+            return Reject(
+                provider=self.name,
+                pool=self.pool_name,
+                reason=RejectReason.COOLDOWN,
+                detail="provider circuit-broken after auth failure",
+            )
+
+        caps = self.capabilities()
+        slot = state.slots.get(self.name)
+        active_slots = slot.active if slot is not None else 0
+        slot_limit = slot.limit if slot is not None else caps.max_slots
+        if slot_limit <= 0 or active_slots >= slot_limit:
+            return Reject(
+                provider=self.name,
+                pool=self.pool_name,
+                reason=RejectReason.NO_SLOT,
+                detail=f"slots full ({active_slots}/{slot_limit})",
+            )
+
+        quotes: list[Quote] = []
+        rejects: list[Reject] = []
+        for sku in caps.skus:
+            outcome = self._evaluate_sku(sku, spec, state, ts)
+            if isinstance(outcome, Quote):
+                quotes.append(outcome)
+            else:
+                rejects.append(outcome)
+
+        if quotes:
+            quotes.sort(key=lambda q: (q.score, q.shadow_cost_usd, q.vram_gb, q.sku))
+            return quotes[0]
+
+        return self._pick_best_reject(rejects)
+
+    def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
+        sku_spec = self._select_sku_for_launch(spec)
+        attempt = int(spec.extra.get("_attempt", 1))
+        timeout_sec = compute_modal_timeout_sec(spec.max_minutes)
+        cpu_cores = max(MODAL_DEFAULT_CPU_CORES, float(spec.resources.cpu))
+        mem_gb = max(MODAL_DEFAULT_MEMORY_MB / 1024.0, float(spec.resources.mem_gb))
+        memory_mb = int(round(mem_gb * 1024))
+        hourly_rate = compute_pessimistic_rate_usd_per_hour(
+            sku_spec.sku,
+            cpu_cores=cpu_cores,
+            mem_gb=mem_gb,
+            rate_overrides=self.rates_usd_per_hour,
+        )
+
+        code_root = self._resolve_code_root(spec)
+        code_bundle = pack_code_bundle(code_root)
+        inputs = _collect_inline_inputs(spec)
+        packages = tuple(spec.env.packages) if spec.env.packages else MODAL_DEFAULT_PIP_PACKAGES
+        deadline_ts = int(time.time() + spec.max_minutes * 60)
+
+        env_vars = {
+            "MAGPIE_JOB_ID": spec.job_id,
+            "MAGPIE_ATTEMPT": str(attempt),
+            "MAGPIE_DEADLINE": str(deadline_ts),
+        }
+
+        rclone_override = spec.extra.get("rclone_config") or spec.extra.get("rclone_conf_path")
+        rclone_path = rclone_override if rclone_override is not None else self.rclone_config_path
+
+        request = ModalLaunchRequest(
+            job_id=spec.job_id,
+            attempt=attempt,
+            sku=sku_spec.sku,
+            gpu=MODAL_SKU_GPU_MAP[sku_spec.sku],
+            cpu_cores=cpu_cores,
+            memory_mb=memory_mb,
+            timeout_sec=timeout_sec,
+            startup_timeout_sec=MODAL_STARTUP_TIMEOUT_SEC,
+            code_bundle=code_bundle,
+            entry=list(spec.entry),
+            env=env_vars,
+            inputs=inputs,
+            packages=packages,
+            rclone_conf=_read_rclone_conf(rclone_path),
+            app_name=self.app_name,
+            keep_warm=0,
+            min_containers=0,
+        )
+
+        remote_id = self.backend.submit(request)
+        handle = Handle(
+            provider=self.name,
+            sku=sku_spec.sku,
+            pool=sku_spec.pool,
+            job_id=spec.job_id,
+            attempt=attempt,
+            remote_id=remote_id,
+            started_at=utc_now(),
+            extra={
+                "timeout_sec": timeout_sec,
+                "startup_timeout_sec": MODAL_STARTUP_TIMEOUT_SEC,
+                "hourly_rate_usd": hourly_rate,
+                "gpu": request.gpu,
+                "cpu_cores": cpu_cores,
+                "memory_mb": memory_mb,
+            },
+        )
+        with self._lock:
+            self._runs[remote_id] = _TrackedRun(
+                handle=handle,
+                hourly_rate_usd=hourly_rate,
+                setup_sec=sku_spec.setup_sec,
+            )
+        return handle
+
+    def poll(self, h: Handle) -> AttemptStatus:
+        res = self.backend.poll(h.remote_id)
+        with self._lock:
+            tracked = self._runs.get(h.remote_id)
+            if tracked is not None:
+                if res.log_tail:
+                    tracked.log_tail = res.log_tail
+                if res.outputs:
+                    tracked.outputs = dict(res.outputs)
+                if res.state in (AttemptState.SUCCEEDED, AttemptState.FAILED, AttemptState.CANCELLED):
+                    tracked.active = False
+                    if not tracked.reconciled:
+                        cost_usd = compute_pessimistic_cost_usd(
+                            res.elapsed_sec,
+                            tracked.hourly_rate_usd,
+                            overhead_sec=tracked.setup_sec,
+                        )
+                        self._pending_usage.append(
+                            UsageEvent(
+                                pool=h.pool,
+                                provider=self.name,
+                                sku=h.sku,
+                                job_id=h.job_id,
+                                attempt=h.attempt,
+                                units=cost_usd,
+                                unit="usd",
+                                source="reconciled",
+                                recorded_at=utc_now(),
+                                extra={
+                                    "remote_id": h.remote_id,
+                                    "elapsed_sec": res.elapsed_sec,
+                                    "overhead_sec": tracked.setup_sec,
+                                    "hourly_rate_usd": tracked.hourly_rate_usd,
+                                },
+                            )
+                        )
+                        tracked.reconciled = True
+
+        return AttemptStatus(
+            state=res.state,
+            exit_code=res.exit_code,
+            provider_signal=res.provider_signal,
+            elapsed_sec=res.elapsed_sec,
+            message=res.message,
+            extra=dict(res.extra),
+        )
+
+    def logs(self, h: Handle, tail: int = 200) -> str:
+        with self._lock:
+            tracked = self._runs.get(h.remote_id)
+            text = tracked.log_tail if tracked is not None else ""
+        if not text:
+            res = self.backend.poll(h.remote_id)
+            text = res.log_tail
+            if tracked is not None and text:
+                with self._lock:
+                    tracked.log_tail = text
+        if not text:
+            return ""
+        lines = text.splitlines()
+        return "\n".join(lines[-tail:]) if tail > 0 else "\n".join(lines)
+
+    def fetch_outputs(self, h: Handle, dest: StoreURI) -> list[str]:
+        with self._lock:
+            tracked = self._runs.get(h.remote_id)
+            outputs = dict(tracked.outputs) if tracked is not None else {}
+        if not outputs:
+            res = self.backend.poll(h.remote_id)
+            if res.outputs:
+                outputs = dict(res.outputs)
+                if tracked is not None:
+                    with self._lock:
+                        tracked.outputs = dict(res.outputs)
+
+        dest_dir = Path(dest).expanduser()
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_resolved = dest_dir.resolve()
+        written: list[str] = []
+        for rel_path in sorted(outputs):
+            content = outputs[rel_path]
+            if not isinstance(content, (bytes, bytearray)):
+                continue
+            target = (dest_dir / rel_path).resolve()
+            try:
+                target.relative_to(dest_resolved)
+            except ValueError:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(bytes(content))
+            written.append(rel_path)
+        return written
+
+    def cancel(self, h: Handle) -> None:
+        self.backend.cancel(h.remote_id)
+        with self._lock:
+            tracked = self._runs.get(h.remote_id)
+            if tracked is not None:
+                tracked.active = False
+
+    def reap_orphans(self) -> list[str]:
+        active_remote = self.backend.list_active()
+        with self._lock:
+            known_active = {rid for rid, run in self._runs.items() if run.active}
+        reaped: list[str] = []
+        for remote_id in active_remote:
+            if remote_id in known_active:
+                continue
+            self.backend.cancel(remote_id)
+            reaped.append(remote_id)
+        return reaped
+
+    def reconcile_usage(self) -> list[UsageEvent]:
+        with self._lock:
+            events = list(self._pending_usage)
+            self._pending_usage.clear()
+        return events
+
+    def _evaluate_sku(
+        self,
+        sku: SkuSpec,
+        spec: JobSpec,
+        state: QuotaState,
+        now: datetime,
+    ) -> Quote | Reject:
+        if not gpu_matches(spec.resources.gpu, sku.gpu):
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.UNSUPPORTED,
+                detail=f"requested gpu={spec.resources.gpu}, sku has {sku.gpu}",
+            )
+
+        if sku.gpus < spec.resources.gpus:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.UNSUPPORTED,
+                detail=f"requested {spec.resources.gpus} GPUs, sku has {sku.gpus}",
+            )
+
+        if sku.vram_gb < spec.resources.min_vram_gb:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.VRAM,
+                detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
+            )
+
+        if not spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes * 0.8:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.RUNTIME_LIMIT,
+                detail=f"max_minutes {spec.max_minutes} > 80% of cap {sku.max_runtime_minutes}",
+            )
+        if spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.RUNTIME_LIMIT,
+                detail=f"max_minutes {spec.max_minutes} > cap {sku.max_runtime_minutes}",
+            )
+
+        cooldown = state.cooldowns.get((self.name, sku.sku))
+        if cooldown is not None and cooldown.until > now:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.COOLDOWN,
+                detail=f"cooldown until {cooldown.until.isoformat()} ({cooldown.reason})",
+            )
+
+        est_minutes = spec.est_minutes if spec.est_minutes is not None else spec.max_minutes
+        est_run_sec = max(1, int((est_minutes * 60) / max(sku.speed_factor, 0.05)))
+        est_start_sec = max(0, sku.setup_sec)
+        cpu_cores = max(MODAL_DEFAULT_CPU_CORES, float(spec.resources.cpu))
+        mem_gb = max(MODAL_DEFAULT_MEMORY_MB / 1024.0, float(spec.resources.mem_gb))
+        hourly_rate = compute_pessimistic_rate_usd_per_hour(
+            sku.sku,
+            cpu_cores=cpu_cores,
+            mem_gb=mem_gb,
+            rate_overrides=self.rates_usd_per_hour,
+        )
+        est_cost_units = compute_pessimistic_cost_usd(est_run_sec, hourly_rate, overhead_sec=est_start_sec)
+
+        pool = state.pools.get(sku.pool)
+        reasons: list[str] = []
+        est_cash_usd = 0.0
+
+        if pool is not None:
+            if pool.exhausted_until is not None and pool.exhausted_until > now:
+                return Reject(
+                    provider=self.name,
+                    sku=sku.sku,
+                    pool=sku.pool,
+                    reason=RejectReason.POOL_EMPTY,
+                    detail=f"pool exhausted until {pool.exhausted_until.isoformat()}",
+                )
+
+            if pool.unit != "none":
+                required_with_margin = est_cost_units * 1.2
+                if required_with_margin > 0 and pool.remaining <= required_with_margin:
+                    return Reject(
+                        provider=self.name,
+                        sku=sku.sku,
+                        pool=sku.pool,
+                        reason=RejectReason.POOL_EMPTY,
+                        detail=f"remaining {pool.remaining:.3f} {pool.unit} <= required {required_with_margin:.3f}",
+                    )
+
+            if pool.is_cash:
+                est_cash_usd = est_cost_units * pool.cash_equiv_rate
+                if est_cash_usd > spec.max_cash_usd:
+                    return Reject(
+                        provider=self.name,
+                        sku=sku.sku,
+                        pool=sku.pool,
+                        reason=RejectReason.CASH_CAP,
+                        detail=f"est_cash_usd {est_cash_usd:.2f} > max_cash_usd {spec.max_cash_usd:.2f}",
+                    )
+
+            shadow_rate, rate_reason = compute_shadow_rate(pool, now)
+            shadow_cost_usd = est_cost_units * shadow_rate
+            reasons.append(rate_reason)
+        else:
+            shadow_cost_usd = 0.0
+            reasons.append("untracked pool (shadow_cost=0)")
+
+        alpha = _URGENCY_ALPHA[spec.urgency]
+        score = shadow_cost_usd + alpha * (est_start_sec + est_run_sec)
+        reasons.append(f"pessimistic_rate=${hourly_rate:.4f}/h")
+        reasons.append(f"est_total_sec={est_start_sec + est_run_sec}")
+
+        return Quote(
+            provider=self.name,
+            sku=sku.sku,
+            pool=sku.pool,
+            est_cost_units=est_cost_units,
+            shadow_cost_usd=shadow_cost_usd,
+            est_cash_usd=est_cash_usd,
+            est_start_sec=est_start_sec,
+            est_run_sec=est_run_sec,
+            score=score,
+            vram_gb=sku.vram_gb,
+            reasons=reasons,
+            extra={"hourly_rate_usd": hourly_rate},
+        )
+
+    def _select_sku_for_launch(self, spec: JobSpec) -> SkuSpec:
+        caps = self.capabilities()
+        requested_sku = spec.extra.get("_sku")
+        if requested_sku:
+            for sku in caps.skus:
+                if sku.sku == requested_sku:
+                    return sku
+
+        matching: list[SkuSpec] = []
+        for sku in caps.skus:
+            if not gpu_matches(spec.resources.gpu, sku.gpu):
+                continue
+            if sku.vram_gb < spec.resources.min_vram_gb:
+                continue
+            if sku.gpus < spec.resources.gpus:
+                continue
+            matching.append(sku)
+
+        if not matching:
+            raise ModalProviderError(
+                f"No Modal SKU satisfies resources={spec.resources.model_dump()}",
+                provider_signal="capacity_no_matching_sku",
+            )
+        matching.sort(key=lambda s: (s.units_per_hour, s.vram_gb, s.sku))
+        return matching[0]
+
+    @staticmethod
+    def _resolve_code_root(spec: JobSpec) -> Path:
+        root_override = getattr(spec.code, "root", None) or spec.code.extra.get("root")
+        raw = root_override or spec.code.uri or "."
+        return Path(str(raw)).expanduser()
+
+    def _pick_best_reject(self, rejects: list[Reject]) -> Reject:
+        if not rejects:
+            return Reject(provider=self.name, pool=self.pool_name, reason=RejectReason.UNSUPPORTED)
+        priority = {
+            RejectReason.POOL_EMPTY: 0,
+            RejectReason.RUNTIME_LIMIT: 1,
+            RejectReason.CASH_CAP: 2,
+            RejectReason.COOLDOWN: 3,
+            RejectReason.VRAM: 4,
+            RejectReason.UNSUPPORTED: 5,
+        }
+        return min(rejects, key=lambda r: priority.get(r.reason, 99))

@@ -6,9 +6,11 @@ from pathlib import Path
 
 from gpupie.ledger import Ledger
 from gpupie.models import Pool, Provider
-from gpupie.providers.local import LocalProvider
+from gpupie.providers import ColabProvider, LocalProvider, ModalProvider
 from gpupie.router import Router
 from gpupie.runner import JobRunner
+
+DEFAULT_POOLS_YAML = Path.home() / ".config" / "gpupie" / "pools.yaml"
 
 
 @dataclass
@@ -25,12 +27,17 @@ def build_runtime(
     runs_root: str | Path | None = None,
     outputs_root: str | Path | None = None,
     providers: list[Provider] | None = None,
+    rclone_config_path: str | Path | None = None,
 ) -> Runtime:
     ledger = Ledger(db_path=db_path)
 
     yaml_candidate = pools_yaml or os.environ.get("GPUPIE_POOLS")
-    if yaml_candidate and Path(yaml_candidate).expanduser().exists():
-        ledger.load_pools_yaml(Path(yaml_candidate).expanduser(), preserve_usage=True)
+    if yaml_candidate:
+        candidate_path = Path(yaml_candidate).expanduser()
+        if candidate_path.exists():
+            ledger.load_pools_yaml(candidate_path, preserve_usage=True)
+    elif DEFAULT_POOLS_YAML.exists():
+        ledger.load_pools_yaml(DEFAULT_POOLS_YAML, preserve_usage=True)
 
     if ledger.get_pool("local-default") is None:
         ledger.upsert_pool(
@@ -45,7 +52,21 @@ def build_runtime(
             preserve_usage=True,
         )
 
-    active_providers = providers if providers is not None else [LocalProvider(runs_root=runs_root)]
+    effective_rclone = (
+        rclone_config_path
+        if rclone_config_path is not None
+        else os.environ.get("GPUPIE_RCLONE_CONFIG") or os.environ.get("RCLONE_CONFIG")
+    )
+
+    active_providers = (
+        providers
+        if providers is not None
+        else [
+            LocalProvider(runs_root=runs_root),
+            ModalProvider(rclone_config_path=effective_rclone),
+            ColabProvider(),
+        ]
+    )
     router = Router(providers=active_providers, ledger=ledger)
     runner = JobRunner(router=router, ledger=ledger, outputs_root=outputs_root)
     return Runtime(ledger=ledger, router=router, runner=runner, providers=active_providers)

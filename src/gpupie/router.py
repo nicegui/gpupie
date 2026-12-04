@@ -21,6 +21,20 @@ _URGENCY_ALPHA = {
     "interactive": 0.001,
 }
 
+_GPU_COMPATIBILITY: dict[str, frozenset[str]] = {
+    "a100-40": frozenset({"a100-40", "a100-80"}),
+}
+
+
+def gpu_matches(requested_gpu: str | None, sku_gpu: str | None) -> bool:
+    if requested_gpu is None:
+        return True
+    if requested_gpu == "none":
+        return sku_gpu == "none"
+    if sku_gpu == requested_gpu:
+        return True
+    return sku_gpu in _GPU_COMPATIBILITY.get(requested_gpu, frozenset())
+
 
 def compute_shadow_rate(pool: Pool, now: datetime) -> tuple[float, str]:
     if pool.unit == "none":
@@ -162,7 +176,7 @@ class Router:
         state: QuotaState,
         now: datetime,
     ) -> Quote | Reject:
-        if spec.resources.gpu is not None and spec.resources.gpu != "none" and sku.gpu != spec.resources.gpu:
+        if not gpu_matches(spec.resources.gpu, sku.gpu):
             return Reject(
                 provider=provider_name,
                 sku=sku.sku,
@@ -254,6 +268,14 @@ class Router:
             shadow_cost_usd = est_cost_units * shadow_rate
             reasons.append(rate_reason)
         else:
+            if sku.units_per_hour > 0:
+                return Reject(
+                    provider=provider_name,
+                    sku=sku.sku,
+                    pool=sku.pool,
+                    reason=RejectReason.POOL_EMPTY,
+                    detail=f"pool {sku.pool} not configured",
+                )
             shadow_cost_usd = 0.0
             reasons.append("untracked pool (shadow_cost=0)")
 

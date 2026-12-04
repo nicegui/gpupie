@@ -27,7 +27,7 @@ from gpupie.models import (
     SlotState,
     UsageEvent,
 )
-from gpupie.providers.local import LocalProvider
+from gpupie.providers import ColabProvider, LocalProvider, ModalProvider
 from gpupie.router import Router
 from gpupie.runner import JobRunner
 
@@ -35,6 +35,7 @@ __all__ = [
     "AttemptRecord",
     "AttemptState",
     "AttemptStatus",
+    "ColabProvider",
     "CodeRef",
     "Cooldown",
     "DataRef",
@@ -47,6 +48,7 @@ __all__ = [
     "Lease",
     "Ledger",
     "LocalProvider",
+    "ModalProvider",
     "Pool",
     "Provider",
     "ProviderCaps",

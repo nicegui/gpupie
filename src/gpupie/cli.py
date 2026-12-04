@@ -50,7 +50,7 @@ def _add_spec_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cwd", type=str, default=".")
     parser.add_argument("--kind", type=str, default="batch")
     parser.add_argument("--gpu", type=str, default=None)
-    parser.add_argument("--min-vram-gb", type=int, default=0)
+    parser.add_argument("--min-vram-gb", "--min-vram", dest="min_vram_gb", type=int, default=0)
     parser.add_argument("--est-minutes", type=int, default=None)
     parser.add_argument("--max-minutes", type=int, default=60)
     parser.add_argument("--checkpointable", action="store_true")

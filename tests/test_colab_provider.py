@@ -1,0 +1,495 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import urllib.error
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from gpupie.classifier import classify_failure
+from gpupie.models import (
+    AttemptState,
+    CodeRef,
+    FailureClass,
+    JobSpec,
+    Lease,
+    Pool,
+    Provider,
+    QuotaState,
+    Quote,
+    Reject,
+    RejectReason,
+    ResourceReq,
+    utc_now,
+)
+from gpupie.providers.colab import (
+    FORBIDDEN_ACCELERATORS,
+    ColabAuthError,
+    ColabCapacityError,
+    ColabMCPClient,
+    ColabProvider,
+    ColabSlotOccupiedError,
+    ColabTokenManager,
+    ColabTransientError,
+    _extract_remaining_cu,
+)
+
+
+def _colab_quota_state(remaining_cu: float = 400.0, granted: float = 500.0) -> QuotaState:
+    return QuotaState(
+        pools={
+            "colab-cu": Pool(
+                name="colab-cu",
+                provider="colab",
+                unit="cu",
+                granted=granted,
+                used_metered=max(0.0, granted - remaining_cu),
+                safety_cap_ratio=1.0,
+                cash_equiv_rate=0.1,
+                is_cash=False,
+                est_demand_per_day=10.0,
+            )
+        }
+    )
+
+
+class FakeHTTPResponse:
+    def __init__(self, body: bytes, content_type: str = "application/json") -> None:
+        self._body = body
+        self.headers = {"Content-Type": content_type}
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def test_capabilities_and_quote_a100_l4_t4_vram_runtime() -> None:
+    provider = ColabProvider(transport=lambda name, args, timeout: (False, "{}", {}))
+    assert isinstance(provider, Provider)
+    assert provider.name == "colab"
+    assert "T4" in FORBIDDEN_ACCELERATORS
+
+    caps = provider.capabilities()
+    assert caps.provider == "colab"
+    assert caps.trust_class == "private"
+    assert {sku.sku for sku in caps.skus} == {"colab-a100", "colab-l4"}
+    by_sku = {sku.sku: sku for sku in caps.skus}
+    assert by_sku["colab-a100"].vram_gb == 40
+    assert by_sku["colab-a100"].pool == "colab-cu"
+    assert by_sku["colab-a100"].max_runtime_minutes == 1440
+    assert by_sku["colab-a100"].units_per_hour == pytest.approx(8.9)
+    assert by_sku["colab-a100"].extra["shape"] == "SHAPE_HIGHMEM"
+    assert by_sku["colab-l4"].vram_gb == 24
+    assert by_sku["colab-l4"].pool == "colab-cu"
+    assert by_sku["colab-l4"].max_runtime_minutes == 1440
+    assert by_sku["colab-l4"].units_per_hour == pytest.approx(1.9)
+    assert by_sku["colab-l4"].extra["shape"] == "SHAPE_STANDARD"
+
+    state = _colab_quota_state()
+
+    l4_quote = provider.quote(
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(gpu="l4", min_vram_gb=16), max_minutes=60),
+        state,
+    )
+    assert isinstance(l4_quote, Quote)
+    assert l4_quote.sku == "colab-l4"
+    assert l4_quote.pool == "colab-cu"
+    assert l4_quote.vram_gb == 24
+
+    a100_quote = provider.quote(
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(gpu="a100-40", min_vram_gb=32), max_minutes=60),
+        state,
+    )
+    assert isinstance(a100_quote, Quote)
+    assert a100_quote.sku == "colab-a100"
+    assert a100_quote.vram_gb == 40
+
+    t4_reject = provider.quote(
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(gpu="t4", min_vram_gb=16), max_minutes=60),
+        state,
+    )
+    assert isinstance(t4_reject, Reject)
+    assert t4_reject.reason == RejectReason.DISALLOWED
+
+    vram_reject = provider.quote(
+        JobSpec(entry=["python3", "train.py"], resources=ResourceReq(min_vram_gb=80), max_minutes=60),
+        state,
+    )
+    assert isinstance(vram_reject, Reject)
+    assert vram_reject.reason == RejectReason.VRAM
+
+    runtime_reject = provider.quote(
+        JobSpec(
+            entry=["python3", "train.py"],
+            resources=ResourceReq(min_vram_gb=16),
+            max_minutes=1300,
+            checkpointable=False,
+        ),
+        state,
+    )
+    assert isinstance(runtime_reject, Reject)
+    assert runtime_reject.reason == RejectReason.RUNTIME_LIMIT
+
+    with pytest.raises(ValueError, match="Forbidden Colab accelerator"):
+        provider.client.create_runtime(variant="VARIANT_GPU", accelerator="T4", shape="SHAPE_STANDARD")
+
+
+def test_full_lifecycle_chunked_upload_popen_env_and_lease_reuse(tmp_path: Path) -> None:
+    code_dir = tmp_path / "project"
+    code_dir.mkdir()
+    (code_dir / "train.py").write_text("print('hello')\n" + ("x" * 2048), encoding="utf-8")
+    (code_dir / "helper.py").write_text("VALUE = 42\n" + ("y" * 2048), encoding="utf-8")
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    poll_responses = iter(
+        [
+            {"stdout": json.dumps({"done": False, "rc": None, "alive": True})},
+            {"stdout": json.dumps({"done": True, "rc": 0, "alive": False})},
+        ]
+    )
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        calls.append((name, args))
+        if name == "create_runtime":
+            return False, "{}", {"name": "projects/p/locations/us/runtimes/rt-a100-1"}
+        if name == "execute_code":
+            code = str(args.get("code") or "")
+            if "open(" in code and "'wb'" in code and "code.tar.gz" in code:
+                return False, "{}", {"session": "projects/p/locations/us/sessions/sess-1", "stdout": ""}
+            if "subprocess.Popen" in code:
+                return False, "{}", {"stdout": "54321\n"}
+            if "'done': done, 'rc': rc, 'alive': alive" in code:
+                return False, "{}", next(poll_responses)
+            if "json.dumps({'log': text})" in code:
+                return False, "{}", {"stdout": json.dumps({"log": "epoch 1\nepoch 2\ndone"})}
+            if "os.walk(root)" in code:
+                encoded = base64.b64encode(b'{"acc": 0.99}').decode("ascii")
+                return False, "{}", {"stdout": json.dumps({"metrics.json": encoded, "../escape.txt": encoded})}
+            return False, "{}", {"stdout": ""}
+        return False, "{}", {}
+
+    provider = ColabProvider(transport=fake_transport, upload_raw_chunk_bytes=60)
+    spec = JobSpec(
+        job_id="job-colab-001",
+        resources=ResourceReq(gpu="a100-40", min_vram_gb=32),
+        code=CodeRef(uri=str(code_dir)),
+        entry=["python3", "train.py", "--epochs", "2"],
+        max_minutes=90,
+        extra={"_attempt": 2},
+    )
+
+    handle = provider.launch(spec)
+    assert handle.provider == "colab"
+    assert handle.sku == "colab-a100"
+    assert handle.pool == "colab-cu"
+    assert handle.remote_id == "projects/p/locations/us/runtimes/rt-a100-1"
+    assert handle.workdir == "/tmp/gpupie_job-colab-001"
+    assert handle.extra["pid"] == 54321
+    assert handle.extra["pid_path"] == "/tmp/gpupie_job-colab-001/attempt_2.pid"
+    assert handle.extra["log_path"] == "/tmp/gpupie_job-colab-001/attempt_2.log"
+    assert handle.extra["rc_path"] == "/tmp/gpupie_job-colab-001/attempt_2.rc"
+    assert handle.extra["reused_lease"] is False
+
+    create_calls = [c for c in calls if c[0] == "create_runtime"]
+    assert len(create_calls) == 1
+    assert create_calls[0][1]["runtime"]["runtimeSpec"] == {
+        "variant": "VARIANT_GPU",
+        "accelerator": "A100",
+        "shape": "SHAPE_HIGHMEM",
+    }
+
+    chunk_calls = [
+        c for c in calls if c[0] == "execute_code" and "base64.b64decode" in str(c[1].get("code", ""))
+    ]
+    assert len(chunk_calls) >= 2
+    for _, c_args in chunk_calls:
+        code = str(c_args["code"])
+        assert len(code.encode("utf-8")) <= 400_500
+
+    launch_calls = [
+        c for c in calls if c[0] == "execute_code" and "subprocess.Popen" in str(c[1].get("code", ""))
+    ]
+    assert len(launch_calls) == 1
+    launch_code = str(launch_calls[0][1]["code"])
+    assert "start_new_session=True" in launch_code
+    for env_key in (
+        "MAGPIE_IN",
+        "MAGPIE_OUT",
+        "MAGPIE_CKPT",
+        "MAGPIE_JOB_ID",
+        "MAGPIE_ATTEMPT",
+        "MAGPIE_DEADLINE",
+    ):
+        assert env_key in launch_code
+    assert "/tmp/gpupie_job-colab-001/in" in launch_code
+    assert "/tmp/gpupie_job-colab-001/out" in launch_code
+    assert "/tmp/gpupie_job-colab-001/ckpt" in launch_code
+
+    s1 = provider.poll(handle)
+    assert s1.state == AttemptState.RUNNING
+    s2 = provider.poll(handle)
+    assert s2.state == AttemptState.SUCCEEDED
+    assert s2.exit_code == 0
+
+    log_text = provider.logs(handle, tail=50)
+    assert "epoch 2" in log_text
+
+    out_dest = tmp_path / "fetched"
+    artifacts = provider.fetch_outputs(handle, str(out_dest))
+    assert artifacts == ["metrics.json"]
+    assert (out_dest / "metrics.json").read_text(encoding="utf-8") == '{"acc": 0.99}'
+    assert not (tmp_path / "escape.txt").exists()
+
+    provider.cancel(handle)
+    kill_calls = [c for c in calls if c[0] == "execute_code" and "os.killpg" in str(c[1].get("code", ""))]
+    assert len(kill_calls) == 1
+
+    valid_lease = Lease(
+        lease_id="lease-a100-1",
+        provider="colab",
+        sku="colab-a100",
+        env_hash=spec.env.env_hash,
+        expires_at=utc_now() + timedelta(minutes=30),
+        extra={
+            "runtime_name": "projects/p/locations/us/runtimes/rt-a100-1",
+            "session_name": "projects/p/locations/us/sessions/sess-1",
+        },
+    )
+    handle2 = provider.launch(spec, lease=valid_lease)
+    assert handle2.extra["reused_lease"] is True
+    assert handle2.remote_id == "projects/p/locations/us/runtimes/rt-a100-1"
+    assert len([c for c in calls if c[0] == "create_runtime"]) == 1
+
+
+def test_precondition_check_failed_distinguishes_occupied_slot_vs_capacity_shortage() -> None:
+    def occupied_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        if name == "create_runtime":
+            return True, "Precondition check failed.", None
+        if name == "list_runtimes":
+            return (
+                False,
+                "{}",
+                {
+                    "runtimes": [
+                        {
+                            "name": "projects/p/locations/us/runtimes/rt-warm-l4",
+                            "state": "RUNNING",
+                            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+                        }
+                    ]
+                },
+            )
+        if name == "execute_code":
+            return True, "FAILED_PRECONDITION: Precondition check failed.", None
+        return False, "{}", {}
+
+    occupied_provider = ColabProvider(transport=occupied_transport)
+    spec = JobSpec(entry=["python3", "train.py"], resources=ResourceReq(gpu="a100-40", min_vram_gb=32))
+    with pytest.raises(ColabSlotOccupiedError) as exc_info:
+        occupied_provider.launch(spec)
+    assert exc_info.value.failure_class == FailureClass.INFRA_TRANSIENT
+    assert exc_info.value.occupied_runtimes == ["projects/p/locations/us/runtimes/rt-warm-l4"]
+    assert classify_failure(None, str(exc_info.value), exc_info.value.provider_signal) == FailureClass.INFRA_TRANSIENT
+
+    from gpupie.models import Handle
+
+    dummy_handle = Handle(
+        provider="colab",
+        sku="colab-a100",
+        pool="colab-cu",
+        job_id="job-precond",
+        attempt=1,
+        remote_id="projects/p/locations/us/runtimes/rt-a100",
+        extra={"session_name": "sess-1", "rc_path": "/tmp/a.rc", "pid_path": "/tmp/a.pid"},
+    )
+    poll_occupied = occupied_provider.poll(dummy_handle)
+    assert poll_occupied.state == AttemptState.FAILED
+    assert poll_occupied.extra["precondition_cause"] == "occupied_slot"
+    assert classify_failure(poll_occupied.exit_code, poll_occupied.message, poll_occupied.provider_signal) == FailureClass.INFRA_TRANSIENT
+
+    def capacity_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        if name == "create_runtime":
+            return True, "Precondition check failed.", None
+        if name == "list_runtimes":
+            return False, "{}", {"runtimes": []}
+        if name == "execute_code":
+            return True, "Precondition check failed.", None
+        return False, "{}", {}
+
+    capacity_provider = ColabProvider(transport=capacity_transport)
+    with pytest.raises(ColabCapacityError) as cap_exc:
+        capacity_provider.launch(spec)
+    assert cap_exc.value.failure_class == FailureClass.CAPACITY
+    assert classify_failure(None, str(cap_exc.value), cap_exc.value.provider_signal) == FailureClass.CAPACITY
+
+    poll_cap = capacity_provider.poll(dummy_handle)
+    assert poll_cap.state == AttemptState.FAILED
+    assert poll_cap.extra["precondition_cause"] == "capacity_shortage"
+    assert classify_failure(poll_cap.exit_code, poll_cap.message, poll_cap.provider_signal) == FailureClass.CAPACITY
+
+
+def test_reap_orphans_deletes_stale_and_incompatible_but_preserves_active_lease() -> None:
+    deleted: list[str] = []
+    old_ts = (utc_now() - timedelta(hours=3)).isoformat()
+    recent_ts = (utc_now() - timedelta(minutes=5)).isoformat()
+
+    runtimes = [
+        {
+            "name": "rt-leased-a100",
+            "state": "RUNNING",
+            "createTime": old_ts,
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"},
+        },
+        {
+            "name": "rt-forbidden-t4",
+            "state": "RUNNING",
+            "createTime": recent_ts,
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+        },
+        {
+            "name": "rt-cpu-incompatible",
+            "state": "RUNNING",
+            "createTime": recent_ts,
+            "runtimeSpec": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
+        },
+        {
+            "name": "rt-stale-l4",
+            "state": "RUNNING",
+            "createTime": old_ts,
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+        },
+        {
+            "name": "rt-already-deleted",
+            "state": "DELETED",
+            "createTime": old_ts,
+            "runtimeSpec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+        },
+    ]
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        if name == "list_runtimes":
+            return False, "{}", {"runtimes": runtimes}
+        if name == "delete_runtime":
+            deleted.append(str(args["name"]))
+            return False, "{}", {}
+        return False, "{}", {}
+
+    active_lease = Lease(
+        lease_id="lease-1",
+        provider="colab",
+        sku="colab-a100",
+        env_hash="env-1",
+        expires_at=utc_now() + timedelta(minutes=45),
+        extra={"runtime_name": "rt-leased-a100"},
+    )
+    provider = ColabProvider(transport=fake_transport, active_leases=[active_lease], orphan_max_age_sec=3600)
+    reaped = provider.reap_orphans()
+
+    assert set(reaped) == {"rt-forbidden-t4", "rt-cpu-incompatible", "rt-stale-l4"}
+    assert "rt-leased-a100" not in deleted
+    assert "rt-already-deleted" not in deleted
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_remaining"),
+    [
+        ({"computeUnitsBalance": 412.5}, 412.5),
+        ({"compute_units_balance": "305.25"}, 305.25),
+        ({"subscription": {"remainingComputeUnits": 128}}, 128.0),
+        ({"quota": {"cu_balance": "88.126"}}, 88.13),
+        ({"userSubscription": {"balance": 50.0}}, 50.0),
+    ],
+)
+def test_reconcile_usage_multi_field_cu_extraction(payload: dict[str, Any], expected_remaining: float) -> None:
+    assert _extract_remaining_cu(payload) == expected_remaining
+
+    provider = ColabProvider(
+        transport=lambda name, args, timeout: (False, "{}", payload),
+        granted_cu=500.0,
+    )
+    events = provider.reconcile_usage()
+    assert len(events) == 1
+    ev = events[0]
+    assert ev.pool == "colab-cu"
+    assert ev.provider == "colab"
+    assert ev.unit == "cu"
+    assert ev.source == "reconciled"
+    assert ev.extra["remaining_cu"] == expected_remaining
+    assert ev.units == pytest.approx(round(500.0 - expected_remaining, 2))
+
+
+def test_reconcile_usage_auth_and_schema_errors() -> None:
+    auth_provider = ColabProvider(
+        transport=lambda name, args, timeout: (True, "Colab MCP HTTP 401: Unauthorized", None),
+    )
+    with pytest.raises(ColabAuthError) as auth_exc:
+        auth_provider.reconcile_usage()
+    assert auth_exc.value.failure_class == FailureClass.AUTH
+
+    schema_provider = ColabProvider(
+        transport=lambda name, args, timeout: (False, "{}", {"tier": "PRO_PLUS"}),
+    )
+    with pytest.raises(ColabTransientError) as schema_exc:
+        schema_provider.reconcile_usage()
+    assert schema_exc.value.failure_class == FailureClass.INFRA_TRANSIENT
+
+
+def test_mcp_client_oauth_refresh_quota_header_and_sse_response(tmp_path: Path) -> None:
+    adc_file = tmp_path / "adc.json"
+    adc_file.write_text(
+        json.dumps(
+            {
+                "client_id": "cid",
+                "client_secret": "csec",
+                "refresh_token": "rtok",
+                "quota_project_id": "my-quota-proj",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_headers: list[dict[str, str]] = []
+    token_calls = 0
+    mcp_calls = 0
+
+    def fake_urlopen(req: Any, timeout: int = 30) -> FakeHTTPResponse:
+        nonlocal token_calls, mcp_calls
+        url = req.full_url
+        if "oauth2.googleapis.com/token" in url:
+            token_calls += 1
+            return FakeHTTPResponse(
+                json.dumps({"access_token": f"tok-{token_calls}", "expires_in": 3600}).encode("utf-8")
+            )
+        mcp_calls += 1
+        seen_headers.append(dict(req.header_items()))
+        if mcp_calls == 1:
+            raise urllib.error.HTTPError(
+                url=url,
+                code=401,
+                msg="Unauthorized",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b"expired"),
+            )
+        sse_body = (
+            "event: message\n"
+            'data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\\"computeUnitsBalance\\": 250.5}"}]}}\n\n'
+        ).encode("utf-8")
+        return FakeHTTPResponse(sse_body, content_type="text/event-stream")
+
+    token_mgr = ColabTokenManager(adc_path=adc_file, urlopen=fake_urlopen)
+    client = ColabMCPClient(token_manager=token_mgr, urlopen=fake_urlopen, sleep_fn=lambda _: None)
+    sub = client.get_subscription()
+    assert sub == {"computeUnitsBalance": 250.5}
+    assert token_calls == 2
+    assert mcp_calls == 2
+    assert seen_headers[-1]["X-goog-user-project"] == "my-quota-proj"
+    assert seen_headers[-1]["Authorization"] == "Bearer tok-2"
