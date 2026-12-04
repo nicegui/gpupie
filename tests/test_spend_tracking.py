@@ -7,6 +7,11 @@ import pytest
 
 from gpupie.ledger import Ledger, parse_time_window
 from gpupie.models import Pool, UsageEvent
+from gpupie.providers.modal import (
+    ModalProvider,
+    fetch_modal_billing_summary,
+    parse_modal_billing_summary,
+)
 
 
 def _make_ledger(tmp_path: Path) -> Ledger:
@@ -353,3 +358,73 @@ def test_summarize_spend_aggregation_cash_equiv_and_filters(tmp_path: Path) -> N
     assert list(summary_pool_only.providers.keys()) == ["modal"]
     assert summary_pool_only.actual_usd == pytest.approx(2.74)
     assert summary_pool_only.billing_source == "actual_api"
+
+
+def test_modal_billing_parser_and_reconcile_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    sample_payload = {
+        "metered_cost": "2.73721039",
+        "billed_cost": "0E-8",
+        "adjustments": {
+            "credits": "-2.71000000",
+        },
+        "metered_cost_breakdown": {
+            "ephemeral_apps": "2.70538881",
+            "network_egress": "0.02721039",
+        },
+    }
+    ev = parse_modal_billing_summary(sample_payload)
+    assert ev is not None
+    assert ev.pool == "modal-free"
+    assert ev.provider == "modal"
+    assert ev.job_id is None
+    assert ev.source == "reconciled"
+    assert ev.unit == "usd"
+    assert ev.units == pytest.approx(2.73721)
+    assert ev.extra["billing_source"] == "modal_billing_api"
+    assert ev.extra["billed_cost_usd"] == pytest.approx(0.0)
+    assert ev.extra["metered_cost_breakdown"]["ephemeral_apps"] == "2.70538881"
+
+    assert parse_modal_billing_summary(None) is None
+    assert parse_modal_billing_summary({}) is None
+    assert parse_modal_billing_summary({"metered_cost": "nan"}) is None
+
+    assert fetch_modal_billing_summary(modal_bin="/nonexistent/modal-bin-xyz") is None
+
+    class _DummyBackend:
+        def submit(self, request):
+            return "r1"
+
+        def poll(self, remote_id):
+            raise NotImplementedError
+
+        def cancel(self, remote_id):
+            return None
+
+        def list_active(self):
+            return []
+
+    provider_ok = ModalProvider(
+        backend=_DummyBackend(),
+        billing_fetcher=lambda period: sample_payload,
+    )
+    events = provider_ok.reconcile_usage()
+    assert len(events) == 1
+    assert events[0].job_id is None
+    assert events[0].units == pytest.approx(2.73721)
+    assert events[0].extra["billing_source"] == "modal_billing_api"
+
+    def _boom(period: str):
+        raise RuntimeError("modal billing unavailable")
+
+    provider_err = ModalProvider(
+        backend=_DummyBackend(),
+        billing_fetcher=_boom,
+    )
+    assert provider_err.reconcile_usage() == []
+
+    provider_disabled = ModalProvider(
+        backend=_DummyBackend(),
+        billing_fetcher=lambda period: sample_payload,
+        enable_billing_api=False,
+    )
+    assert provider_disabled.reconcile_usage() == []

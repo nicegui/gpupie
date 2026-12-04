@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import json
+import math
 import os
 import shutil
 import subprocess
@@ -10,7 +12,7 @@ import threading
 import time
 import tomllib
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -399,6 +401,98 @@ def _read_modal_toml_credentials(toml_path: Path) -> tuple[str, str] | None:
     if token_id and token_secret:
         return token_id, token_secret
     return None
+
+
+def _parse_optional_nonneg_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _resolve_modal_cli_bin(modal_bin: str | None = None) -> str | None:
+    if modal_bin:
+        return modal_bin
+    sibling = Path(sys.executable).resolve().parent / "modal"
+    if sibling.is_file():
+        return str(sibling)
+    return shutil.which("modal")
+
+
+def fetch_modal_billing_summary(
+    period: str = "this month",
+    *,
+    modal_bin: str | None = None,
+    profile: str | None = None,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any] | None:
+    resolved_bin = _resolve_modal_cli_bin(modal_bin)
+    if not resolved_bin:
+        return None
+    cmd = [resolved_bin, "billing", "summary", "--for", period, "--json"]
+    if profile:
+        cmd.extend(["--profile", profile])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def parse_modal_billing_summary(
+    payload: Mapping[str, Any] | None,
+    *,
+    pool_name: str = MODAL_POOL_NAME,
+    provider_name: str = "modal",
+    period: str = "this month",
+    now: datetime | None = None,
+) -> UsageEvent | None:
+    if not isinstance(payload, Mapping):
+        return None
+    metered_cost = _parse_optional_nonneg_float(payload.get("metered_cost"))
+    billed_cost = _parse_optional_nonneg_float(payload.get("billed_cost"))
+    effective_usd = metered_cost if metered_cost is not None else billed_cost
+    if effective_usd is None:
+        return None
+    extra: dict[str, Any] = {
+        "billing_source": "modal_billing_api",
+        "period": period,
+        "metered_cost_usd": round(metered_cost, 6) if metered_cost is not None else None,
+        "billed_cost_usd": round(billed_cost, 6) if billed_cost is not None else None,
+    }
+    if isinstance(payload.get("adjustments"), Mapping):
+        extra["adjustments"] = dict(payload["adjustments"])
+    if isinstance(payload.get("metered_cost_breakdown"), Mapping):
+        extra["metered_cost_breakdown"] = dict(payload["metered_cost_breakdown"])
+    return UsageEvent(
+        pool=pool_name,
+        provider=provider_name,
+        sku="modal-billing",
+        job_id=None,
+        attempt=None,
+        units=round(effective_usd, 6),
+        unit="usd",
+        source="reconciled",
+        recorded_at=now or utc_now(),
+        extra=extra,
+    )
 
 
 def resolve_modal_credentials(
@@ -1004,6 +1098,9 @@ class ModalProvider:
         cache_volume_name: str | None = MODAL_DEFAULT_CACHE_VOLUME_NAME,
         cache_mount_path: str = MODAL_DEFAULT_CACHE_MOUNT_PATH,
         backend: ModalBackend | None = None,
+        billing_fetcher: Callable[[str], Mapping[str, Any] | None] | None = None,
+        enable_billing_api: bool | None = None,
+        billing_period: str = "this month",
     ) -> None:
         self.pool_name = pool_name
         self.max_slots = max_slots
@@ -1015,6 +1112,12 @@ class ModalProvider:
         self.rclone_config_path = rclone_config_path
         self.cache_volume_name = cache_volume_name
         self.cache_mount_path = cache_mount_path
+        self.billing_fetcher = billing_fetcher
+        self.billing_period = billing_period
+        if enable_billing_api is None:
+            self.enable_billing_api = billing_fetcher is not None or backend is None
+        else:
+            self.enable_billing_api = bool(enable_billing_api)
         self.backend: ModalBackend = (
             backend
             if backend is not None
@@ -1313,6 +1416,20 @@ class ModalProvider:
         with self._lock:
             events = list(self._pending_usage)
             self._pending_usage.clear()
+        if self.enable_billing_api:
+            fetcher = self.billing_fetcher or fetch_modal_billing_summary
+            try:
+                payload = fetcher(self.billing_period)
+            except Exception:
+                payload = None
+            billing_event = parse_modal_billing_summary(
+                payload,
+                pool_name=self.pool_name,
+                provider_name=self.name,
+                period=self.billing_period,
+            )
+            if billing_event is not None:
+                events.append(billing_event)
         return events
 
     def _evaluate_sku(
