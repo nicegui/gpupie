@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import fnmatch
 import json
+import math
 import os
 import re
 import shlex
@@ -61,6 +62,11 @@ _URGENCY_ALPHA: dict[str, float] = {
 
 _STOPPED_VM_STATES: frozenset[str] = frozenset({"TERMINATED", "STOPPED", "SUSPENDED"})
 _TRANSITION_VM_STATES: frozenset[str] = frozenset({"PROVISIONING", "STAGING", "STOPPING", "SUSPENDING"})
+
+_BQ_TABLE_RE = re.compile(r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_$-]+){1,2}$")
+_INVOICE_MONTH_RE = re.compile(r"^\d{4}(?:0[1-9]|1[0-2])$")
+_GCP_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_GCP_SERVICE_DESC_RE = re.compile(r"^[A-Za-z0-9 _./&()+-]{1,128}$")
 
 _AUTH_ERROR_MARKERS: tuple[str, ...] = (
     "401",
@@ -333,6 +339,199 @@ def _parse_bool_env(raw: str | None, default: bool) -> bool:
     return default
 
 
+def _parse_optional_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return val
+
+
+def _parse_optional_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def build_gcp_billing_sql(
+    bq_table: str,
+    *,
+    project_id: str | None = None,
+    invoice_month: str | None = None,
+    service_description: str | None = None,
+) -> str:
+    table = str(bq_table).strip()
+    if not _BQ_TABLE_RE.fullmatch(table):
+        raise ValueError(f"Invalid BigQuery billing table identifier: {bq_table!r}")
+
+    month = utc_now().strftime("%Y%m") if invoice_month is None else str(invoice_month).strip()
+    if not _INVOICE_MONTH_RE.fullmatch(month):
+        raise ValueError(f"Invalid invoice_month (expected YYYYMM): {invoice_month!r}")
+
+    where_clauses = [f"invoice.month = '{month}'"]
+
+    if project_id is not None:
+        pid = str(project_id).strip()
+        if pid:
+            if not _GCP_PROJECT_ID_RE.fullmatch(pid):
+                raise ValueError(f"Invalid GCP project_id: {project_id!r}")
+            where_clauses.append(f"project.id = '{pid}'")
+
+    if service_description is not None:
+        svc = str(service_description).strip()
+        if svc:
+            if not _GCP_SERVICE_DESC_RE.fullmatch(svc) or "--" in svc or "/*" in svc:
+                raise ValueError(f"Invalid GCP service_description: {service_description!r}")
+            where_clauses.append(f"service.description = '{svc}'")
+
+    where_sql = " AND ".join(where_clauses)
+    return (
+        "SELECT "
+        "COALESCE(SUM(cost), 0.0) AS gross_cost_usd, "
+        "COALESCE(SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0.0)), 0.0) AS credits_usd, "
+        "COALESCE(SUM(cost), 0.0) + COALESCE(SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0.0)), 0.0) AS net_cost_usd, "
+        "COUNT(*) AS row_count, "
+        "ANY_VALUE(currency) AS currency "
+        f"FROM `{table}` "
+        f"WHERE {where_sql}"
+    )
+
+
+def parse_gcp_billing_summary(
+    raw: str | list[dict[str, Any]] | dict[str, Any],
+) -> dict[str, Any] | None:
+    parsed: Any
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+    else:
+        parsed = raw
+
+    if isinstance(parsed, list):
+        if not parsed:
+            return {
+                "gross_cost_usd": 0.0,
+                "credits_usd": 0.0,
+                "net_cost_usd": 0.0,
+                "row_count": 0,
+                "currency": "USD",
+            }
+        row = parsed[0]
+    elif isinstance(parsed, Mapping):
+        row = parsed
+    else:
+        return None
+
+    if not isinstance(row, Mapping):
+        return None
+    if not any(key in row for key in ("gross_cost_usd", "credits_usd", "net_cost_usd")):
+        return None
+
+    gross_raw = row.get("gross_cost_usd")
+    if gross_raw is None:
+        gross_cost = 0.0
+    else:
+        gross_parsed = _parse_optional_float(gross_raw)
+        if gross_parsed is None:
+            return None
+        gross_cost = gross_parsed
+
+    credits_raw = row.get("credits_usd")
+    if credits_raw is None:
+        credits_val = 0.0
+    else:
+        credits_parsed = _parse_optional_float(credits_raw)
+        if credits_parsed is None:
+            return None
+        credits_val = credits_parsed
+
+    net_raw = row.get("net_cost_usd")
+    if net_raw is None:
+        net_cost = gross_cost + credits_val
+    else:
+        net_parsed = _parse_optional_float(net_raw)
+        if net_parsed is None:
+            return None
+        net_cost = net_parsed
+
+    row_count_raw = row.get("row_count")
+    row_count = 0 if row_count_raw is None else (_parse_optional_int(row_count_raw) or 0)
+    currency = str(row.get("currency") or "USD").strip() or "USD"
+
+    result: dict[str, Any] = {
+        "gross_cost_usd": round(gross_cost, 6),
+        "credits_usd": round(credits_val, 6),
+        "net_cost_usd": round(net_cost, 6),
+        "row_count": max(0, row_count),
+        "currency": currency,
+    }
+    if row.get("period") is not None:
+        result["period"] = str(row["period"]).strip()
+    return result
+
+
+def fetch_gcp_billing_summary(
+    bq_table: str,
+    *,
+    bq_bin: str = "bq",
+    project_id: str | None = None,
+    invoice_month: str | None = None,
+    service_description: str | None = None,
+    runner: CommandRunner | Callable[..., CommandResult] | None = None,
+    timeout_sec: float = 30.0,
+) -> dict[str, Any] | None:
+    try:
+        sql = build_gcp_billing_sql(
+            bq_table,
+            project_id=project_id,
+            invoice_month=invoice_month,
+            service_description=service_description,
+        )
+    except ValueError:
+        return None
+
+    table_parts = str(bq_table).strip().split(".")
+    billing_project = table_parts[0] if len(table_parts) == 3 else (project_id.strip() if project_id else "")
+
+    cmd: list[str] = [
+        bq_bin,
+        "query",
+        "--use_legacy_sql=false",
+        "--format=json",
+        "--quiet",
+    ]
+    if billing_project:
+        cmd.append(f"--project_id={billing_project}")
+    cmd.append(sql)
+
+    active_runner: CommandRunner | Callable[..., CommandResult] = (
+        runner if runner is not None else SubprocessCommandRunner()
+    )
+    try:
+        if isinstance(active_runner, CommandRunner):
+            res = active_runner.run(cmd, timeout_sec=timeout_sec)
+        else:
+            res = active_runner(cmd, timeout_sec=timeout_sec)
+    except Exception:
+        return None
+
+    if res.returncode != 0:
+        return None
+    return parse_gcp_billing_summary(res.stdout)
+
+
 def _sanitize_path_segment(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(raw).strip()).strip("-.")
     return cleaned or "job"
@@ -421,6 +620,12 @@ class GcpVmProvider:
         ssh_ready_timeout_sec: float = GCP_VM_DEFAULT_SSH_READY_TIMEOUT_SEC,
         ssh_poll_interval_sec: float = GCP_VM_DEFAULT_SSH_POLL_INTERVAL_SEC,
         gcloud_bin: str = "gcloud",
+        bq_bin: str = "bq",
+        billing_bq_table: str | None = None,
+        billing_service: str | None = None,
+        billing_use_net_cost: bool | None = None,
+        billing_fetcher: Callable[[], dict[str, Any] | None] | None = None,
+        enable_billing_api: bool | None = None,
         rclone_config_path: str | Path | None = None,
         remote_runs_root: str = GCP_VM_REMOTE_RUNS_ROOT,
         runner: CommandRunner | Callable[..., CommandResult] | None = None,
@@ -463,6 +668,29 @@ class GcpVmProvider:
         self.ssh_ready_timeout_sec = float(ssh_ready_timeout_sec)
         self.ssh_poll_interval_sec = float(ssh_poll_interval_sec)
         self.gcloud_bin = gcloud_bin
+        self.bq_bin = bq_bin
+        raw_bq_table = (
+            billing_bq_table
+            if billing_bq_table is not None
+            else os.environ.get("GPUPIE_GCP_BILLING_BQ_TABLE", "")
+        )
+        self.billing_bq_table: str | None = raw_bq_table.strip() or None
+        raw_billing_service = (
+            billing_service
+            if billing_service is not None
+            else os.environ.get("GPUPIE_GCP_BILLING_SERVICE", "")
+        )
+        self.billing_service: str | None = raw_billing_service.strip() or None
+        self.billing_use_net_cost = (
+            bool(billing_use_net_cost)
+            if billing_use_net_cost is not None
+            else _parse_bool_env(os.environ.get("GPUPIE_GCP_BILLING_USE_NET"), False)
+        )
+        self.billing_fetcher = billing_fetcher
+        if enable_billing_api is None:
+            self.enable_billing_api = bool(billing_fetcher is not None or self.billing_bq_table)
+        else:
+            self.enable_billing_api = bool(enable_billing_api)
         self.rclone_config_path = rclone_config_path
         self.remote_runs_root = remote_runs_root.rstrip("/") or GCP_VM_REMOTE_RUNS_ROOT
         self.runner: CommandRunner | Callable[..., CommandResult] = (
@@ -1120,7 +1348,64 @@ class GcpVmProvider:
                 f"gcloud instances describe returned empty status for {self.instance}",
                 provider_signal="transient_empty_status",
             )
-        return []
+        if not self.enable_billing_api:
+            return []
+        invoice_month = utc_now().strftime("%Y%m")
+        try:
+            if self.billing_fetcher is not None:
+                raw_summary = self.billing_fetcher()
+                summary = parse_gcp_billing_summary(raw_summary) if raw_summary is not None else None
+            elif self.billing_bq_table:
+                summary = fetch_gcp_billing_summary(
+                    self.billing_bq_table,
+                    bq_bin=self.bq_bin,
+                    project_id=self.project,
+                    invoice_month=invoice_month,
+                    service_description=self.billing_service,
+                    runner=self.runner,
+                )
+            else:
+                summary = None
+        except Exception:
+            return []
+        if not isinstance(summary, Mapping):
+            return []
+        gross_cost = _parse_optional_float(summary.get("gross_cost_usd"))
+        credits_val = _parse_optional_float(summary.get("credits_usd"))
+        net_cost = _parse_optional_float(summary.get("net_cost_usd"))
+        if gross_cost is None and net_cost is None:
+            return []
+        gross_val = gross_cost if gross_cost is not None else 0.0
+        credits_num = credits_val if credits_val is not None else 0.0
+        net_val = net_cost if net_cost is not None else (gross_val + credits_num)
+        selected_cost_usd = net_val if self.billing_use_net_cost else gross_val
+        period = str(summary.get("period") or invoice_month)
+        currency = str(summary.get("currency") or "USD")
+        return [
+            UsageEvent(
+                pool=self.pool_name,
+                provider=self.name,
+                sku="billing_summary",
+                job_id=None,
+                attempt=None,
+                units=round(max(0.0, selected_cost_usd), 6),
+                unit="usd",
+                source="reconciled",
+                recorded_at=utc_now(),
+                extra={
+                    "billing_source": "gcp_billing_bq",
+                    "snapshot": True,
+                    "period": period,
+                    "gross_cost_usd": round(gross_val, 6),
+                    "credits_usd": round(credits_num, 6),
+                    "net_cost_usd": round(net_val, 6),
+                    "billed_cost_usd": round(max(0.0, net_val), 6),
+                    "currency": currency,
+                    "bq_table": self.billing_bq_table,
+                    "project": self.project,
+                },
+            )
+        ]
 
     def _run_cmd(
         self,

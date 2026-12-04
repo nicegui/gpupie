@@ -7,6 +7,13 @@ import pytest
 
 from gpupie.ledger import Ledger, parse_time_window
 from gpupie.models import Pool, UsageEvent
+from gpupie.providers.gcp_vm import (
+    CommandResult,
+    GcpVmProvider,
+    build_gcp_billing_sql,
+    fetch_gcp_billing_summary,
+    parse_gcp_billing_summary,
+)
 from gpupie.providers.modal import (
     ModalProvider,
     fetch_modal_billing_summary,
@@ -575,3 +582,290 @@ def test_web_api_spend_and_dashboard_panel(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_build_gcp_billing_sql_validation_and_filters() -> None:
+    sql_minimal = build_gcp_billing_sql("my-proj.billing_ds.gcp_billing_export_v1_ABC123")
+    assert "FROM `my-proj.billing_ds.gcp_billing_export_v1_ABC123`" in sql_minimal
+    assert "invoice.month = '" in sql_minimal
+    assert "project.id" not in sql_minimal
+    assert "service.description" not in sql_minimal
+    assert "SUM(cost)" in sql_minimal
+    assert "UNNEST(credits)" in sql_minimal
+
+    sql_full = build_gcp_billing_sql(
+        "billing_ds.export_table$202612",
+        project_id="my-gcp-project",
+        invoice_month="202612",
+        service_description="Compute Engine",
+    )
+    assert "FROM `billing_ds.export_table$202612`" in sql_full
+    assert "invoice.month = '202612'" in sql_full
+    assert "project.id = 'my-gcp-project'" in sql_full
+    assert "service.description = 'Compute Engine'" in sql_full
+
+    for bad_table in (
+        "",
+        "single_part",
+        "a.b.c.d",
+        "proj.ds.tbl; DROP TABLE x",
+        "proj.ds.`tbl`",
+        "proj.ds.tbl -- comment",
+        "proj.ds.tbl' OR '1'='1",
+    ):
+        with pytest.raises(ValueError):
+            build_gcp_billing_sql(bad_table)
+
+    for bad_month in ("", "2026-12", "202613", "202600", "202612' OR '1'='1"):
+        with pytest.raises(ValueError):
+            build_gcp_billing_sql("proj.ds.tbl", invoice_month=bad_month)
+
+    with pytest.raises(ValueError):
+        build_gcp_billing_sql("proj.ds.tbl", project_id="my-gcp-project' OR '1'='1")
+
+    with pytest.raises(ValueError):
+        build_gcp_billing_sql("proj.ds.tbl", service_description="Compute Engine'; DROP TABLE x; --")
+
+
+def test_parse_gcp_billing_summary_variants() -> None:
+    raw_json = (
+        '[{"gross_cost_usd": "14.2567891", "credits_usd": "-3.50", '
+        '"net_cost_usd": "10.7567891", "row_count": "42", "currency": "USD"}]'
+    )
+    parsed = parse_gcp_billing_summary(raw_json)
+    assert parsed == {
+        "gross_cost_usd": 14.256789,
+        "credits_usd": -3.5,
+        "net_cost_usd": 10.756789,
+        "row_count": 42,
+        "currency": "USD",
+    }
+
+    empty_arr = parse_gcp_billing_summary("[]")
+    assert empty_arr == {
+        "gross_cost_usd": 0.0,
+        "credits_usd": 0.0,
+        "net_cost_usd": 0.0,
+        "row_count": 0,
+        "currency": "USD",
+    }
+
+    null_sums = parse_gcp_billing_summary(
+        [{"gross_cost_usd": None, "credits_usd": None, "net_cost_usd": None, "row_count": "0", "currency": None}]
+    )
+    assert null_sums == {
+        "gross_cost_usd": 0.0,
+        "credits_usd": 0.0,
+        "net_cost_usd": 0.0,
+        "row_count": 0,
+        "currency": "USD",
+    }
+
+    dict_input = parse_gcp_billing_summary({"gross_cost_usd": 5.5, "credits_usd": -1.25})
+    assert dict_input is not None
+    assert dict_input["gross_cost_usd"] == pytest.approx(5.5)
+    assert dict_input["credits_usd"] == pytest.approx(-1.25)
+    assert dict_input["net_cost_usd"] == pytest.approx(4.25)
+
+    assert parse_gcp_billing_summary("") is None
+    assert parse_gcp_billing_summary("not-json") is None
+    assert parse_gcp_billing_summary("{}") is None
+    assert parse_gcp_billing_summary([{"gross_cost_usd": "nan"}]) is None
+
+
+def test_fetch_gcp_billing_summary_runner_and_fallbacks() -> None:
+    captured_cmds: list[list[str]] = []
+
+    def ok_runner(args: list[str], **kwargs) -> CommandResult:
+        captured_cmds.append(list(args))
+        return CommandResult(
+            0,
+            stdout='[{"gross_cost_usd":"8.40","credits_usd":"-2.10","net_cost_usd":"6.30","row_count":"11","currency":"USD"}]',
+        )
+
+    res = fetch_gcp_billing_summary(
+        "billing-proj.billing_ds.gcp_billing_export_v1_XYZ",
+        bq_bin="bq-custom",
+        project_id="my-gcp-project",
+        invoice_month="202612",
+        service_description="Compute Engine",
+        runner=ok_runner,
+    )
+    assert res is not None
+    assert res["gross_cost_usd"] == pytest.approx(8.4)
+    assert res["credits_usd"] == pytest.approx(-2.1)
+    assert res["net_cost_usd"] == pytest.approx(6.3)
+    assert res["row_count"] == 11
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert cmd[:5] == ["bq-custom", "query", "--use_legacy_sql=false", "--format=json", "--quiet"]
+    assert "--project_id=billing-proj" in cmd
+    assert "project.id = 'my-gcp-project'" in cmd[-1]
+    assert "service.description = 'Compute Engine'" in cmd[-1]
+
+    assert (
+        fetch_gcp_billing_summary(
+            "billing-proj.billing_ds.export",
+            runner=lambda args, **_: CommandResult(1, stderr="Access Denied"),
+        )
+        is None
+    )
+
+    def missing_bin_runner(args: list[str], **kwargs) -> CommandResult:
+        raise FileNotFoundError("bq not found")
+
+    assert (
+        fetch_gcp_billing_summary(
+            "billing-proj.billing_ds.export",
+            runner=missing_bin_runner,
+        )
+        is None
+    )
+
+    assert (
+        fetch_gcp_billing_summary(
+            "billing-proj.billing_ds.export",
+            bq_bin="/nonexistent/bq-bin-xyz",
+        )
+        is None
+    )
+
+    assert fetch_gcp_billing_summary("bad_table; DROP TABLE x", runner=ok_runner) is None
+
+
+def test_gcp_vm_reconcile_usage_billing_bq_and_ledger_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GPUPIE_GCP_BILLING_BQ_TABLE", raising=False)
+    monkeypatch.delenv("GPUPIE_GCP_BILLING_SERVICE", raising=False)
+    monkeypatch.delenv("GPUPIE_GCP_BILLING_USE_NET", raising=False)
+
+    describe_only = lambda args, **_: CommandResult(0, stdout="TERMINATED\n")
+
+    provider_disabled = GcpVmProvider(runner=describe_only)
+    assert provider_disabled.enable_billing_api is False
+    assert provider_disabled.reconcile_usage() == []
+
+    sample_summary = {
+        "gross_cost_usd": 12.75,
+        "credits_usd": -4.25,
+        "net_cost_usd": 8.50,
+        "row_count": 20,
+        "currency": "USD",
+    }
+
+    provider_gross = GcpVmProvider(
+        runner=describe_only,
+        billing_bq_table="billing-proj.ds.export_v1",
+        billing_fetcher=lambda: sample_summary,
+    )
+    events_gross = provider_gross.reconcile_usage()
+    assert len(events_gross) == 1
+    ev = events_gross[0]
+    assert ev.pool == "gcp-cash"
+    assert ev.provider == "gcp_vm"
+    assert ev.sku == "billing_summary"
+    assert ev.job_id is None
+    assert ev.attempt is None
+    assert ev.unit == "usd"
+    assert ev.source == "reconciled"
+    assert ev.units == pytest.approx(12.75)
+    assert ev.extra["billing_source"] == "gcp_billing_bq"
+    assert ev.extra["snapshot"] is True
+    assert ev.extra["gross_cost_usd"] == pytest.approx(12.75)
+    assert ev.extra["credits_usd"] == pytest.approx(-4.25)
+    assert ev.extra["net_cost_usd"] == pytest.approx(8.50)
+    assert ev.extra["currency"] == "USD"
+    assert ev.extra["bq_table"] == "billing-proj.ds.export_v1"
+    assert ev.extra["project"] == provider_gross.project
+
+    provider_net = GcpVmProvider(
+        runner=describe_only,
+        billing_fetcher=lambda: sample_summary,
+        billing_use_net_cost=True,
+    )
+    events_net = provider_net.reconcile_usage()
+    assert len(events_net) == 1
+    assert events_net[0].units == pytest.approx(8.50)
+
+    provider_net_clamped = GcpVmProvider(
+        runner=describe_only,
+        billing_fetcher=lambda: {"gross_cost_usd": 2.0, "credits_usd": -5.0, "net_cost_usd": -3.0},
+        billing_use_net_cost=True,
+    )
+    events_clamped = provider_net_clamped.reconcile_usage()
+    assert len(events_clamped) == 1
+    assert events_clamped[0].units == pytest.approx(0.0)
+
+    def boom_fetcher() -> dict[str, object] | None:
+        raise RuntimeError("bq billing error")
+
+    provider_err = GcpVmProvider(runner=describe_only, billing_fetcher=boom_fetcher)
+    assert provider_err.reconcile_usage() == []
+
+    provider_explicit_off = GcpVmProvider(
+        runner=describe_only,
+        billing_fetcher=lambda: sample_summary,
+        enable_billing_api=False,
+    )
+    assert provider_explicit_off.reconcile_usage() == []
+
+    def bq_and_gcloud_runner(args: list[str], **kwargs) -> CommandResult:
+        if args[0] == "gcloud":
+            return CommandResult(0, stdout="TERMINATED\n")
+        if args[0] == "bq":
+            return CommandResult(
+                0,
+                stdout='[{"gross_cost_usd":"3.21","credits_usd":"-0.21","net_cost_usd":"3.00","row_count":"5","currency":"USD"}]',
+            )
+        raise AssertionError(f"Unexpected cmd: {args}")
+
+    monkeypatch.setenv("GPUPIE_GCP_BILLING_BQ_TABLE", "billing-proj.ds.gcp_billing_export_v1")
+    monkeypatch.setenv("GPUPIE_GCP_BILLING_SERVICE", "Compute Engine")
+    monkeypatch.setenv("GPUPIE_GCP_BILLING_USE_NET", "true")
+    provider_env = GcpVmProvider(runner=bq_and_gcloud_runner)
+    assert provider_env.enable_billing_api is True
+    assert provider_env.billing_use_net_cost is True
+    events_env = provider_env.reconcile_usage()
+    assert len(events_env) == 1
+    assert events_env[0].units == pytest.approx(3.00)
+
+    ledger = Ledger(db_path=tmp_path / "gcp_spend.db")
+    ledger.upsert_pool(
+        Pool(
+            name="gcp-cash",
+            provider="gcp_vm",
+            unit="usd",
+            granted=100.0,
+            safety_cap_ratio=1.0,
+            cash_equiv_rate=1.0,
+            is_cash=True,
+        )
+    )
+    ledger.record_usage(
+        UsageEvent(
+            pool="gcp-cash",
+            provider="gcp_vm",
+            sku="gcp-l4",
+            job_id="job-gcp-1",
+            attempt=1,
+            units=1.42,
+            unit="usd",
+            source="metered",
+        )
+    )
+    for reconciled_ev in events_gross:
+        ledger.record_usage(reconciled_ev)
+
+    gcp_pool = ledger.get_pool("gcp-cash")
+    assert gcp_pool is not None
+    assert gcp_pool.used_reconciled == pytest.approx(12.75)
+
+    spend = ledger.summarize_spend(provider="gcp_vm")
+    assert spend.actual_usd == pytest.approx(12.75)
+    assert spend.est_usd == pytest.approx(1.42)
+    assert spend.billing_source == "actual_api"
+    assert spend.providers["gcp_vm"].actual_usd == pytest.approx(12.75)
+    assert spend.providers["gcp_vm"].billing_source == "actual_api"
+    assert spend.providers["gcp_vm"].pools["gcp-cash"].extra["billing_api_source"] == "gcp_billing_bq"
