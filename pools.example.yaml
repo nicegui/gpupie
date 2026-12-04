@@ -1,0 +1,45 @@
+pools:
+  - name: local-default
+    provider: local
+    unit: none
+    granted: 0.0
+    safety_cap_ratio: 1.0
+    cash_equiv_rate: 0.0
+    is_cash: false
+    est_demand_per_day: 0.0
+    shadow_k: 2.0
+    min_reserved_vram_gb: 0
+
+  - name: modal-free
+    provider: modal
+    unit: usd
+    granted: 30.0
+    safety_cap_ratio: 0.833
+    cash_equiv_rate: 1.0
+    is_cash: false
+    est_demand_per_day: 1.0
+    shadow_k: 2.0
+    min_reserved_vram_gb: 0
+
+  - name: colab-cu
+    provider: colab
+    unit: cu
+    granted: 600.0
+    rollover_days: 90
+    safety_cap_ratio: 0.9
+    cash_equiv_rate: 0.1
+    is_cash: false
+    est_demand_per_day: 5.0
+    shadow_k: 2.0
+    min_reserved_vram_gb: 32
+
+  - name: kaggle-weekly
+    provider: kaggle
+    unit: hour
+    granted: 30.0
+    safety_cap_ratio: 0.9
+    cash_equiv_rate: 0.4
+    is_cash: false
+    est_demand_per_day: 3.0
+    shadow_k: 2.0
+    min_reserved_vram_gb: 0

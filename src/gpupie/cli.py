@@ -1,0 +1,153 @@
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from gpupie.mcp_server import GpupieMCPTools, run_mcp_server
+from gpupie.models import CodeRef, JobSpec, JobState, ResourceReq
+from gpupie.runtime import build_runtime
+
+
+def _load_spec_from_args(args: argparse.Namespace) -> JobSpec:
+    if getattr(args, "spec", None):
+        raw_text = Path(args.spec).expanduser().read_text(encoding="utf-8")
+        data = yaml.safe_load(raw_text)
+        return JobSpec.model_validate(data)
+
+    if not getattr(args, "entry", None):
+        raise SystemExit("Provide either --spec <file> or --entry <command>.")
+
+    entry = shlex.split(args.entry)
+    return JobSpec(
+        kind=args.kind,
+        entry=entry,
+        code=CodeRef(uri=args.cwd),
+        resources=ResourceReq(
+            gpu=args.gpu,
+            min_vram_gb=args.min_vram_gb,
+        ),
+        est_minutes=args.est_minutes,
+        max_minutes=args.max_minutes,
+        checkpointable=args.checkpointable,
+        urgency=args.urgency,
+        trust_class=args.trust_class,
+        allow=args.allow,
+        deny=args.deny or [],
+        max_cash_usd=args.max_cash_usd,
+        outputs_dest=args.outputs_dest,
+    )
+
+
+def _add_spec_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--spec", type=str, default=None)
+    parser.add_argument("--entry", type=str, default=None)
+    parser.add_argument("--cwd", type=str, default=".")
+    parser.add_argument("--kind", type=str, default="batch")
+    parser.add_argument("--gpu", type=str, default=None)
+    parser.add_argument("--min-vram-gb", type=int, default=0)
+    parser.add_argument("--est-minutes", type=int, default=None)
+    parser.add_argument("--max-minutes", type=int, default=60)
+    parser.add_argument("--checkpointable", action="store_true")
+    parser.add_argument("--urgency", choices=("batch", "interactive"), default="batch")
+    parser.add_argument("--trust-class", choices=("private", "any"), default="private")
+    parser.add_argument("--allow", nargs="*", default=None)
+    parser.add_argument("--deny", nargs="*", default=None)
+    parser.add_argument("--max-cash-usd", type=float, default=0.0)
+    parser.add_argument("--outputs-dest", type=str, default=None)
+
+
+def _print_json(payload: Any) -> None:
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="gpm")
+    parser.add_argument("--db", type=str, default=None)
+    parser.add_argument("--pools", type=str, default=None)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_submit = sub.add_parser("submit")
+    _add_spec_flags(p_submit)
+
+    p_run = sub.add_parser("run")
+    _add_spec_flags(p_run)
+
+    p_status = sub.add_parser("status")
+    p_status.add_argument("job_id", type=str)
+
+    p_logs = sub.add_parser("logs")
+    p_logs.add_argument("job_id", type=str)
+    p_logs.add_argument("--tail", type=int, default=200)
+
+    p_cancel = sub.add_parser("cancel")
+    p_cancel.add_argument("job_id", type=str)
+
+    sub.add_parser("quota")
+
+    p_explain = sub.add_parser("explain")
+    _add_spec_flags(p_explain)
+
+    sub.add_parser("mcp")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "mcp":
+        run_mcp_server(db_path=args.db, pools_yaml=args.pools)
+        return 0
+
+    rt = build_runtime(db_path=args.db, pools_yaml=args.pools)
+    tools = GpupieMCPTools(rt)
+
+    if args.command == "submit":
+        spec = _load_spec_from_args(args)
+        plan = rt.router.explain(spec)
+        rt.ledger.create_job(spec, state=JobState.QUEUED)
+        _print_json({"job_id": spec.job_id, "state": JobState.QUEUED.value, "plan": plan.model_dump(mode="json")})
+        return 0
+
+    if args.command == "run":
+        spec = _load_spec_from_args(args)
+        result = rt.runner.run(spec)
+        _print_json(result.model_dump(mode="json"))
+        return 0 if result.status == "ok" else 1
+
+    if args.command == "status":
+        payload = tools.gpu_status(args.job_id)
+        _print_json(payload)
+        return 0 if payload.get("found") else 1
+
+    if args.command == "logs":
+        text = rt.runner.logs(args.job_id, tail=args.tail)
+        print(text)
+        return 0
+
+    if args.command == "cancel":
+        payload = tools.gpu_cancel(args.job_id)
+        _print_json(payload)
+        return 0 if payload.get("cancelled") else 1
+
+    if args.command == "quota":
+        _print_json(tools.gpu_quota())
+        return 0
+
+    if args.command == "explain":
+        spec = _load_spec_from_args(args)
+        plan = rt.router.explain(spec)
+        _print_json(plan.model_dump(mode="json"))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
