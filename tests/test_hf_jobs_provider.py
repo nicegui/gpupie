@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from gpupie.classifier import classify_failure
+from gpupie.ledger import Ledger
 from gpupie.models import (
     AttemptState,
     FailureClass,
@@ -30,6 +31,7 @@ from gpupie.providers.hf_jobs import (
     compute_hf_timeout_minutes,
     resolve_hf_token,
 )
+from gpupie.router import Router
 
 
 class FakeCommandRunner:
@@ -118,19 +120,29 @@ def test_capabilities_and_protocol_conformance(tmp_path: Path) -> None:
     assert caps.supports_checkpoint is True
 
     by_sku = {sku.sku: sku for sku in caps.skus}
-    assert set(by_sku) == {"hf-t4", "hf-l4", "hf-a10g", "hf-l40s"}
-
     expected = {
-        "hf-t4": ("t4", 16, 0.40, 0.6, "t4-small"),
-        "hf-l4": ("l4", 24, 0.80, 1.0, "l4x1"),
-        "hf-a10g": ("a10", 24, 1.00, 1.1, "a10g-small"),
-        "hf-l40s": ("l40s", 48, 1.80, 1.7, "l40sx1"),
+        "hf-t4": ("t4", 16, 1, 4.0, 15.0, 0.40, 0.6, "t4-small"),
+        "hf-t4-medium": ("t4", 16, 1, 8.0, 30.0, 0.60, 0.65, "t4-medium"),
+        "hf-l4": ("l4", 24, 1, 8.0, 30.0, 0.80, 1.0, "l4x1"),
+        "hf-l4x4": ("l4", 24, 4, 48.0, 186.0, 3.80, 1.0, "l4x4"),
+        "hf-a10g": ("a10", 24, 1, 4.0, 15.0, 1.00, 1.1, "a10g-small"),
+        "hf-a10g-large": ("a10g", 24, 1, 12.0, 46.0, 1.50, 1.15, "a10g-large"),
+        "hf-a10g-largex2": ("a10g", 24, 2, 24.0, 92.0, 3.00, 1.15, "a10g-largex2"),
+        "hf-a10g-largex4": ("a10g", 24, 4, 48.0, 184.0, 5.00, 1.15, "a10g-largex4"),
+        "hf-l40s": ("l40s", 48, 1, 8.0, 62.0, 1.80, 1.7, "l40sx1"),
+        "hf-l40sx4": ("l40s", 48, 4, 48.0, 384.0, 8.30, 1.7, "l40sx4"),
+        "hf-a100-large": ("a100-80", 80, 1, 12.0, 142.0, 2.50, 2.5, "a100-large"),
     }
-    for sku_name, (gpu, vram_gb, rate, speed_factor, flavor) in expected.items():
+    assert set(by_sku) == set(expected)
+
+    for sku_name, (gpu, vram_gb, gpus, cpu_cores, mem_gb, rate, speed_factor, flavor) in expected.items():
         sku = by_sku[sku_name]
         assert sku.pool == "hf-cash"
         assert sku.gpu == gpu
         assert sku.vram_gb == vram_gb
+        assert sku.gpus == gpus
+        assert sku.cpu_cores == pytest.approx(cpu_cores)
+        assert sku.mem_gb == pytest.approx(mem_gb)
         assert sku.units_per_hour == pytest.approx(rate)
         assert sku.speed_factor == pytest.approx(speed_factor)
         assert sku.max_runtime_minutes == HF_JOBS_MAX_RUNTIME_MINUTES
@@ -174,9 +186,23 @@ def test_quote_skus_vram_reject_and_cash_cap(tmp_path: Path) -> None:
         assert 0.0 < quote.est_cash_usd <= 5.0
         assert quote.shadow_cost_usd == pytest.approx(quote.est_cash_usd)
 
+    a100_quote = provider.quote(
+        JobSpec(
+            entry=["python", "train.py"],
+            resources=ResourceReq(min_vram_gb=80),
+            max_minutes=60,
+            max_cash_usd=20.0,
+        ),
+        state,
+        now=now,
+    )
+    assert isinstance(a100_quote, Quote)
+    assert a100_quote.sku == "hf-a100-large"
+    assert a100_quote.extra["flavor"] == "a100-large"
+
     vram_spec = JobSpec(
         entry=["python", "train.py"],
-        resources=ResourceReq(min_vram_gb=80),
+        resources=ResourceReq(min_vram_gb=120),
         max_minutes=60,
         max_cash_usd=20.0,
     )
@@ -334,3 +360,73 @@ def test_reap_orphans_cancels_stale_untracked_jobs(
     reaped = provider.reap_orphans()
     assert reaped == ["job-orphan-1", "job-orphan-2"]
     assert runner.cancelled_ids == ["job-orphan-1", "job-orphan-2"]
+
+
+def test_hf_jobs_high_cpu_ram_and_multi_gpu_selection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    runner = FakeCommandRunner()
+    provider = HFJobsProvider(runner=runner, token_path=tmp_path / "missing_token")
+    state = QuotaState(pools={"hf-cash": _hf_cash_pool(granted=500.0)})
+
+    cases = [
+        (ResourceReq(gpu="t4", cpu=8, mem_gb=24), "hf-t4-medium", "t4-medium"),
+        (ResourceReq(gpu="a10g", cpu=12, mem_gb=40), "hf-a10g-large", "a10g-large"),
+        (ResourceReq(gpu="a10g", gpus=2), "hf-a10g-largex2", "a10g-largex2"),
+        (ResourceReq(gpu="a10g", gpus=4, cpu=48), "hf-a10g-largex4", "a10g-largex4"),
+        (ResourceReq(gpu="l4", gpus=4), "hf-l4x4", "l4x4"),
+        (ResourceReq(gpu="l40s", gpus=4, mem_gb=300), "hf-l40sx4", "l40sx4"),
+        (ResourceReq(gpu="a100-80", mem_gb=120), "hf-a100-large", "a100-large"),
+    ]
+    for req, expected_sku, expected_flavor in cases:
+        spec = JobSpec(entry=["python", "train.py"], resources=req, max_minutes=60, max_cash_usd=20.0)
+        q = provider.quote(spec, state, now=now)
+        assert isinstance(q, Quote)
+        assert q.sku == expected_sku
+        assert q.extra["flavor"] == expected_flavor
+
+    rej_cpu = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="t4", cpu=16), max_cash_usd=20.0),
+        state,
+        now=now,
+    )
+    assert isinstance(rej_cpu, Reject)
+    assert rej_cpu.reason == RejectReason.INSUFFICIENT_CPU
+
+    rej_mem = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="t4", mem_gb=64), max_cash_usd=20.0),
+        state,
+        now=now,
+    )
+    assert isinstance(rej_mem, Reject)
+    assert rej_mem.reason == RejectReason.INSUFFICIENT_MEM
+
+    ledger = Ledger(db_path=tmp_path / "hf_router.db")
+    ledger.upsert_pool(_hf_cash_pool(granted=500.0))
+    router = Router(providers=[provider], ledger=ledger)
+    plan = router.explain(
+        JobSpec(
+            entry=["python", "train.py"],
+            resources=ResourceReq(gpu="a10g", gpus=2, cpu=20, mem_gb=80),
+            max_minutes=60,
+            max_cash_usd=20.0,
+        ),
+        now=now,
+    )
+    assert plan.selected is not None
+    assert plan.selected.sku == "hf-a10g-largex2"
+
+    monkeypatch.setenv("HF_TOKEN", "hf_test_multi")
+    handle = provider.launch(
+        JobSpec(
+            entry=["python", "train.py"],
+            resources=ResourceReq(gpu="a10g", gpus=2, cpu=20, mem_gb=80),
+            max_minutes=60,
+            max_cash_usd=20.0,
+        )
+    )
+    assert handle.sku == "hf-a10g-largex2"
+    launch_args, _ = runner.calls[-1]
+    assert launch_args[launch_args.index("--flavor") + 1] == "a10g-largex2"

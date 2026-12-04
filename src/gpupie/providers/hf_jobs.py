@@ -45,37 +45,133 @@ HF_JOBS_SKU_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "sku": "hf-t4",
         "gpu": "t4",
         "vram_gb": 16,
+        "gpus": 1,
+        "cpu_cores": 4.0,
+        "mem_gb": 15.0,
         "units_per_hour": 0.40,
         "unit": "usd",
         "flavor": "t4-small",
         "speed_factor": 0.6,
     },
     {
+        "sku": "hf-t4-medium",
+        "gpu": "t4",
+        "vram_gb": 16,
+        "gpus": 1,
+        "cpu_cores": 8.0,
+        "mem_gb": 30.0,
+        "units_per_hour": 0.60,
+        "unit": "usd",
+        "flavor": "t4-medium",
+        "speed_factor": 0.65,
+    },
+    {
         "sku": "hf-l4",
         "gpu": "l4",
         "vram_gb": 24,
+        "gpus": 1,
+        "cpu_cores": 8.0,
+        "mem_gb": 30.0,
         "units_per_hour": 0.80,
         "unit": "usd",
         "flavor": "l4x1",
         "speed_factor": 1.0,
     },
     {
+        "sku": "hf-l4x4",
+        "gpu": "l4",
+        "vram_gb": 24,
+        "gpus": 4,
+        "cpu_cores": 48.0,
+        "mem_gb": 186.0,
+        "units_per_hour": 3.80,
+        "unit": "usd",
+        "flavor": "l4x4",
+        "speed_factor": 1.0,
+    },
+    {
         "sku": "hf-a10g",
         "gpu": "a10",
         "vram_gb": 24,
+        "gpus": 1,
+        "cpu_cores": 4.0,
+        "mem_gb": 15.0,
         "units_per_hour": 1.00,
         "unit": "usd",
         "flavor": "a10g-small",
         "speed_factor": 1.1,
     },
     {
+        "sku": "hf-a10g-large",
+        "gpu": "a10g",
+        "vram_gb": 24,
+        "gpus": 1,
+        "cpu_cores": 12.0,
+        "mem_gb": 46.0,
+        "units_per_hour": 1.50,
+        "unit": "usd",
+        "flavor": "a10g-large",
+        "speed_factor": 1.15,
+    },
+    {
+        "sku": "hf-a10g-largex2",
+        "gpu": "a10g",
+        "vram_gb": 24,
+        "gpus": 2,
+        "cpu_cores": 24.0,
+        "mem_gb": 92.0,
+        "units_per_hour": 3.00,
+        "unit": "usd",
+        "flavor": "a10g-largex2",
+        "speed_factor": 1.15,
+    },
+    {
+        "sku": "hf-a10g-largex4",
+        "gpu": "a10g",
+        "vram_gb": 24,
+        "gpus": 4,
+        "cpu_cores": 48.0,
+        "mem_gb": 184.0,
+        "units_per_hour": 5.00,
+        "unit": "usd",
+        "flavor": "a10g-largex4",
+        "speed_factor": 1.15,
+    },
+    {
         "sku": "hf-l40s",
         "gpu": "l40s",
         "vram_gb": 48,
+        "gpus": 1,
+        "cpu_cores": 8.0,
+        "mem_gb": 62.0,
         "units_per_hour": 1.80,
         "unit": "usd",
         "flavor": "l40sx1",
         "speed_factor": 1.7,
+    },
+    {
+        "sku": "hf-l40sx4",
+        "gpu": "l40s",
+        "vram_gb": 48,
+        "gpus": 4,
+        "cpu_cores": 48.0,
+        "mem_gb": 384.0,
+        "units_per_hour": 8.30,
+        "unit": "usd",
+        "flavor": "l40sx4",
+        "speed_factor": 1.7,
+    },
+    {
+        "sku": "hf-a100-large",
+        "gpu": "a100-80",
+        "vram_gb": 80,
+        "gpus": 1,
+        "cpu_cores": 12.0,
+        "mem_gb": 142.0,
+        "units_per_hour": 2.50,
+        "unit": "usd",
+        "flavor": "a100-large",
+        "speed_factor": 2.5,
     },
 )
 
@@ -437,7 +533,9 @@ class HFJobsProvider:
                 pool=self.pool_name,
                 gpu=item["gpu"],
                 vram_gb=int(item["vram_gb"]),
-                gpus=1,
+                gpus=int(item.get("gpus", 1)),
+                cpu_cores=float(item.get("cpu_cores", 0.0)),
+                mem_gb=float(item.get("mem_gb", 0.0)),
                 max_runtime_minutes=HF_JOBS_MAX_RUNTIME_MINUTES,
                 units_per_hour=self.rates_usd_per_hour[item["sku"]],
                 setup_sec=HF_JOBS_DEFAULT_SETUP_SEC,
@@ -791,6 +889,24 @@ class HFJobsProvider:
                 detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
             )
 
+        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_CPU,
+                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
+            )
+
+        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_MEM,
+                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
+            )
+
         if not spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes * 0.8:
             return Reject(
                 provider=self.name,
@@ -918,6 +1034,10 @@ class HFJobsProvider:
                 continue
             if sku.gpus < spec.resources.gpus:
                 continue
+            if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
+                continue
+            if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
+                continue
             matching.append(sku)
 
         if not matching:
@@ -937,6 +1057,8 @@ class HFJobsProvider:
             RejectReason.CASH_CAP: 2,
             RejectReason.COOLDOWN: 3,
             RejectReason.VRAM: 4,
-            RejectReason.UNSUPPORTED: 5,
+            RejectReason.INSUFFICIENT_CPU: 5,
+            RejectReason.INSUFFICIENT_MEM: 6,
+            RejectReason.UNSUPPORTED: 7,
         }
         return min(rejects, key=lambda r: priority.get(r.reason, 99))

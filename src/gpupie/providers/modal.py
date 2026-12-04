@@ -55,26 +55,130 @@ MODAL_MAX_TOTAL_OUTPUT_BYTES = 16 * 1024 * 1024
 MODAL_LOG_TAIL_CHARS = 32768
 MODAL_REMOTE_WORK_ROOT = "/tmp/gpupie_modal_job"
 MODAL_REMOTE_RCLONE_CONF = "/tmp/.gpupie_modal_rclone.conf"
+MODAL_DEFAULT_CACHE_VOLUME_NAME = "gpupie-cache"
+MODAL_DEFAULT_CACHE_MOUNT_PATH = "/cache"
 DEFAULT_MODAL_ENV_PATH = Path("/etc/qstrategy/notify.env")
 DEFAULT_MODAL_TOML_PATH = Path.home() / ".modal.toml"
 
 MODAL_SKU_GPU_MAP: dict[str, str | None] = {
     "modal-cpu": None,
     "modal-l4": "L4",
+    "modal-l4x2": "L4:2",
+    "modal-l40s": "L40S",
     "modal-a100-80": "A100-80GB",
+    "modal-a100-80x2": "A100-80GB:2",
+    "modal-a100-80x4": "A100-80GB:4",
+    "modal-h100": "H100",
+    "modal-h100x2": "H100:2",
 }
 
 MODAL_BASE_GPU_RATES_USD_PER_HOUR: dict[str, float] = {
     "modal-cpu": 0.00,
     "modal-l4": 0.74,
+    "modal-l4x2": 1.48,
+    "modal-l40s": 1.74,
     "modal-a100-80": 2.69,
+    "modal-a100-80x2": 5.38,
+    "modal-a100-80x4": 10.76,
+    "modal-h100": 3.69,
+    "modal-h100x2": 7.38,
 }
 
 MODAL_CPU_RAM_OVERHEAD_USD_PER_HOUR: dict[str, float] = {
     "modal-cpu": 0.25,
     "modal-l4": 0.21,
+    "modal-l4x2": 0.21,
+    "modal-l40s": 0.21,
     "modal-a100-80": 0.26,
+    "modal-a100-80x2": 0.26,
+    "modal-a100-80x4": 0.26,
+    "modal-h100": 0.26,
+    "modal-h100x2": 0.26,
 }
+
+MODAL_SKU_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "sku": "modal-cpu",
+        "gpu": "none",
+        "vram_gb": 0,
+        "gpus": 1,
+        "cpu_cores": 64.0,
+        "mem_gb": 256.0,
+        "speed_factor": 1.0,
+    },
+    {
+        "sku": "modal-l4",
+        "gpu": "l4",
+        "vram_gb": 24,
+        "gpus": 1,
+        "cpu_cores": 32.0,
+        "mem_gb": 128.0,
+        "speed_factor": 1.0,
+    },
+    {
+        "sku": "modal-l4x2",
+        "gpu": "l4",
+        "vram_gb": 24,
+        "gpus": 2,
+        "cpu_cores": 64.0,
+        "mem_gb": 256.0,
+        "speed_factor": 1.0,
+    },
+    {
+        "sku": "modal-l40s",
+        "gpu": "l40s",
+        "vram_gb": 48,
+        "gpus": 1,
+        "cpu_cores": 32.0,
+        "mem_gb": 128.0,
+        "speed_factor": 1.8,
+    },
+    {
+        "sku": "modal-a100-80",
+        "gpu": "a100-80",
+        "vram_gb": 80,
+        "gpus": 1,
+        "cpu_cores": 32.0,
+        "mem_gb": 128.0,
+        "speed_factor": 2.5,
+    },
+    {
+        "sku": "modal-a100-80x2",
+        "gpu": "a100-80",
+        "vram_gb": 80,
+        "gpus": 2,
+        "cpu_cores": 64.0,
+        "mem_gb": 256.0,
+        "speed_factor": 2.5,
+    },
+    {
+        "sku": "modal-a100-80x4",
+        "gpu": "a100-80",
+        "vram_gb": 80,
+        "gpus": 4,
+        "cpu_cores": 64.0,
+        "mem_gb": 256.0,
+        "speed_factor": 2.5,
+    },
+    {
+        "sku": "modal-h100",
+        "gpu": "h100",
+        "vram_gb": 80,
+        "gpus": 1,
+        "cpu_cores": 32.0,
+        "mem_gb": 128.0,
+        "speed_factor": 3.2,
+    },
+    {
+        "sku": "modal-h100x2",
+        "gpu": "h100",
+        "vram_gb": 80,
+        "gpus": 2,
+        "cpu_cores": 64.0,
+        "mem_gb": 256.0,
+        "speed_factor": 3.2,
+    },
+)
 
 MODAL_DEFAULT_RATES_USD_PER_HOUR: dict[str, float] = {
     sku: round(MODAL_BASE_GPU_RATES_USD_PER_HOUR[sku] + MODAL_CPU_RAM_OVERHEAD_USD_PER_HOUR[sku], 4)
@@ -178,6 +282,8 @@ class ModalLaunchRequest:
     keep_warm: int = 0
     min_containers: int = 0
     pull_globs: tuple[str, ...] = ()
+    cache_volume_name: str | None = None
+    cache_mount_path: str = MODAL_DEFAULT_CACHE_MOUNT_PATH
 
 
 @dataclass
@@ -384,6 +490,9 @@ def modal_container_entry(
     rclone_conf: bytes | None = None,
     work_root: str = MODAL_REMOTE_WORK_ROOT,
     pull_globs: list[str] | tuple[str, ...] = (),
+    max_output_file_bytes: int = MODAL_MAX_OUTPUT_FILE_BYTES,
+    max_total_output_bytes: int = MODAL_MAX_TOTAL_OUTPUT_BYTES,
+    log_tail_chars: int = MODAL_LOG_TAIL_CHARS,
 ) -> dict[str, Any]:
     import io as _io
     import os as _os
@@ -400,9 +509,6 @@ def modal_container_entry(
     out_dir = root / "out"
     ckpt_dir = root / "ckpt"
     conf_path = "/tmp/.gpupie_modal_rclone.conf"
-    max_output_file_bytes = 2 * 1024 * 1024
-    max_total_output_bytes = 16 * 1024 * 1024
-    log_tail_chars = 8000
 
     _shutil.rmtree(root, ignore_errors=True)
     for directory in (code_dir, in_dir, out_dir, ckpt_dir):
@@ -559,15 +665,29 @@ class _SdkRunState:
     cancelled: bool = False
 
 
+def _cache_env_vars(cache_mount_path: str) -> dict[str, str]:
+    mount = cache_mount_path.rstrip("/") or MODAL_DEFAULT_CACHE_MOUNT_PATH
+    return {
+        "HF_HOME": f"{mount}/hf",
+        "PIP_CACHE_DIR": f"{mount}/pip",
+        "TORCH_HOME": f"{mount}/torch",
+        "GPUPIE_CACHE_DIR": mount,
+    }
+
+
 class SdkModalBackend:
     def __init__(
         self,
         *,
         env_path: Path = DEFAULT_MODAL_ENV_PATH,
         toml_path: Path = DEFAULT_MODAL_TOML_PATH,
+        cache_volume_name: str | None = MODAL_DEFAULT_CACHE_VOLUME_NAME,
+        cache_mount_path: str = MODAL_DEFAULT_CACHE_MOUNT_PATH,
     ) -> None:
         self.env_path = Path(env_path)
         self.toml_path = Path(toml_path)
+        self.cache_volume_name = cache_volume_name
+        self.cache_mount_path = cache_mount_path
         self._lock = threading.Lock()
         self._runs: dict[str, _SdkRunState] = {}
 
@@ -617,6 +737,21 @@ class SdkModalBackend:
                 if request.gpu is not None:
                     fn_kwargs["gpu"] = request.gpu
 
+                volume_name = (
+                    request.cache_volume_name
+                    if request.cache_volume_name is not None
+                    else self.cache_volume_name
+                )
+                mount_path = (request.cache_mount_path or self.cache_mount_path).rstrip("/") or MODAL_DEFAULT_CACHE_MOUNT_PATH
+                launch_env = dict(request.env)
+                if volume_name:
+                    for k, v in _cache_env_vars(mount_path).items():
+                        launch_env.setdefault(k, v)
+                    volume_cls = getattr(modal_mod, "Volume", None)
+                    if volume_cls is not None and hasattr(volume_cls, "from_name"):
+                        vol = volume_cls.from_name(volume_name, create_if_missing=True)
+                        fn_kwargs["volumes"] = {mount_path: vol}
+
                 standalone_entry = types.FunctionType(
                     modal_container_entry.__code__,
                     {"__builtins__": __builtins__},
@@ -634,12 +769,15 @@ class SdkModalBackend:
                     call = remote_fn.spawn(
                         request.code_bundle,
                         list(request.entry),
-                        dict(request.env),
+                        launch_env,
                         dict(request.inputs),
                         job_timeout,
                         request.rclone_conf,
                         MODAL_REMOTE_WORK_ROOT,
                         list(request.pull_globs),
+                        MODAL_MAX_OUTPUT_FILE_BYTES,
+                        MODAL_MAX_TOTAL_OUTPUT_BYTES,
+                        MODAL_LOG_TAIL_CHARS,
                     )
                     with self._lock:
                         run_state.call_obj = call
@@ -779,6 +917,8 @@ class ModalProvider:
         env_path: str | Path = DEFAULT_MODAL_ENV_PATH,
         toml_path: str | Path = DEFAULT_MODAL_TOML_PATH,
         rclone_config_path: str | Path | None = None,
+        cache_volume_name: str | None = MODAL_DEFAULT_CACHE_VOLUME_NAME,
+        cache_mount_path: str = MODAL_DEFAULT_CACHE_MOUNT_PATH,
         backend: ModalBackend | None = None,
     ) -> None:
         self.pool_name = pool_name
@@ -789,10 +929,17 @@ class ModalProvider:
                 self.rates_usd_per_hour[sku] = float(rate)
         self.app_name = app_name
         self.rclone_config_path = rclone_config_path
+        self.cache_volume_name = cache_volume_name
+        self.cache_mount_path = cache_mount_path
         self.backend: ModalBackend = (
             backend
             if backend is not None
-            else SdkModalBackend(env_path=Path(env_path), toml_path=Path(toml_path))
+            else SdkModalBackend(
+                env_path=Path(env_path),
+                toml_path=Path(toml_path),
+                cache_volume_name=cache_volume_name,
+                cache_mount_path=cache_mount_path,
+            )
         )
         self._lock = threading.Lock()
         self._runs: dict[str, _TrackedRun] = {}
@@ -805,41 +952,20 @@ class ModalProvider:
             max_slots=self.max_slots,
             skus=[
                 SkuSpec(
-                    sku="modal-cpu",
+                    sku=item["sku"],
                     pool=self.pool_name,
-                    gpu="none",
-                    vram_gb=0,
-                    gpus=1,
+                    gpu=item["gpu"],
+                    vram_gb=int(item["vram_gb"]),
+                    gpus=int(item["gpus"]),
+                    cpu_cores=float(item["cpu_cores"]),
+                    mem_gb=float(item["mem_gb"]),
                     max_runtime_minutes=MODAL_MAX_RUNTIME_MINUTES,
-                    units_per_hour=self.rates_usd_per_hour["modal-cpu"],
+                    units_per_hour=self.rates_usd_per_hour[item["sku"]],
                     setup_sec=MODAL_DEFAULT_SETUP_SEC,
-                    speed_factor=1.0,
-                    extra={"base_gpu_rate_usd_per_hour": MODAL_BASE_GPU_RATES_USD_PER_HOUR["modal-cpu"]},
-                ),
-                SkuSpec(
-                    sku="modal-l4",
-                    pool=self.pool_name,
-                    gpu="l4",
-                    vram_gb=24,
-                    gpus=1,
-                    max_runtime_minutes=MODAL_MAX_RUNTIME_MINUTES,
-                    units_per_hour=self.rates_usd_per_hour["modal-l4"],
-                    setup_sec=MODAL_DEFAULT_SETUP_SEC,
-                    speed_factor=1.0,
-                    extra={"base_gpu_rate_usd_per_hour": MODAL_BASE_GPU_RATES_USD_PER_HOUR["modal-l4"]},
-                ),
-                SkuSpec(
-                    sku="modal-a100-80",
-                    pool=self.pool_name,
-                    gpu="a100-80",
-                    vram_gb=80,
-                    gpus=1,
-                    max_runtime_minutes=MODAL_MAX_RUNTIME_MINUTES,
-                    units_per_hour=self.rates_usd_per_hour["modal-a100-80"],
-                    setup_sec=MODAL_DEFAULT_SETUP_SEC,
-                    speed_factor=2.5,
-                    extra={"base_gpu_rate_usd_per_hour": MODAL_BASE_GPU_RATES_USD_PER_HOUR["modal-a100-80"]},
-                ),
+                    speed_factor=float(item["speed_factor"]),
+                    extra={"base_gpu_rate_usd_per_hour": MODAL_BASE_GPU_RATES_USD_PER_HOUR[item["sku"]]},
+                )
+                for item in MODAL_SKU_DEFINITIONS
             ],
             supports_checkpoint=True,
         )
@@ -912,11 +1038,23 @@ class ModalProvider:
         packages = tuple(spec.env.packages) if spec.env.packages else MODAL_DEFAULT_PIP_PACKAGES
         deadline_ts = int(time.time() + spec.max_minutes * 60)
 
-        env_vars = {
-            "MAGPIE_JOB_ID": spec.job_id,
-            "MAGPIE_ATTEMPT": str(attempt),
-            "MAGPIE_DEADLINE": str(deadline_ts),
-        }
+        env_vars: dict[str, str] = {}
+        if self.cache_volume_name:
+            env_vars.update(_cache_env_vars(self.cache_mount_path))
+        extra_env = spec.extra.get("env")
+        if isinstance(extra_env, Mapping):
+            for key, value in extra_env.items():
+                k = str(key)
+                if k.startswith("MAGPIE_"):
+                    continue
+                env_vars[k] = str(value)
+        env_vars.update(
+            {
+                "MAGPIE_JOB_ID": spec.job_id,
+                "MAGPIE_ATTEMPT": str(attempt),
+                "MAGPIE_DEADLINE": str(deadline_ts),
+            }
+        )
 
         rclone_override = (
             spec.extra.get("rclone_config_path")
@@ -945,6 +1083,8 @@ class ModalProvider:
             keep_warm=0,
             min_containers=0,
             pull_globs=pull_globs,
+            cache_volume_name=self.cache_volume_name,
+            cache_mount_path=self.cache_mount_path,
         )
 
         remote_id = self.backend.submit(request)
@@ -1124,6 +1264,24 @@ class ModalProvider:
                 detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
             )
 
+        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_CPU,
+                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
+            )
+
+        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
+            return Reject(
+                provider=self.name,
+                sku=sku.sku,
+                pool=sku.pool,
+                reason=RejectReason.INSUFFICIENT_MEM,
+                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
+            )
+
         if not spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes * 0.8:
             return Reject(
                 provider=self.name,
@@ -1243,6 +1401,10 @@ class ModalProvider:
                 continue
             if sku.gpus < spec.resources.gpus:
                 continue
+            if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
+                continue
+            if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
+                continue
             matching.append(sku)
 
         if not matching:
@@ -1268,6 +1430,8 @@ class ModalProvider:
             RejectReason.CASH_CAP: 2,
             RejectReason.COOLDOWN: 3,
             RejectReason.VRAM: 4,
-            RejectReason.UNSUPPORTED: 5,
+            RejectReason.INSUFFICIENT_CPU: 5,
+            RejectReason.INSUFFICIENT_MEM: 6,
+            RejectReason.UNSUPPORTED: 7,
         }
         return min(rejects, key=lambda r: priority.get(r.reason, 99))

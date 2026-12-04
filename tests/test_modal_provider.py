@@ -27,7 +27,11 @@ from gpupie.models import (
     ResourceReq,
 )
 from gpupie.providers.modal import (
+    MODAL_LOG_TAIL_CHARS,
     MODAL_MAX_BUNDLE_FILE_BYTES,
+    MODAL_MAX_OUTPUT_FILE_BYTES,
+    MODAL_MAX_TOTAL_OUTPUT_BYTES,
+    MODAL_SKU_GPU_MAP,
     MODAL_STARTUP_TIMEOUT_SEC,
     CodeBundleError,
     ModalLaunchRequest,
@@ -166,24 +170,42 @@ def test_capabilities_and_protocol_conformance(tmp_path: Path) -> None:
     assert caps.supports_checkpoint is True
 
     by_sku = {sku.sku: sku for sku in caps.skus}
-    assert set(by_sku) == {"modal-cpu", "modal-l4", "modal-a100-80"}
+    assert set(by_sku) == {
+        "modal-cpu",
+        "modal-l4",
+        "modal-l4x2",
+        "modal-l40s",
+        "modal-a100-80",
+        "modal-a100-80x2",
+        "modal-a100-80x4",
+        "modal-h100",
+        "modal-h100x2",
+    }
 
-    assert by_sku["modal-l4"].pool == "modal-free"
-    assert by_sku["modal-l4"].gpu == "l4"
-    assert by_sku["modal-l4"].vram_gb == 24
-    assert by_sku["modal-l4"].max_runtime_minutes == 1440
+    expected_specs = {
+        "modal-cpu": ("none", 0, 1, 64.0, 256.0, None),
+        "modal-l4": ("l4", 24, 1, 32.0, 128.0, "L4"),
+        "modal-l4x2": ("l4", 24, 2, 64.0, 256.0, "L4:2"),
+        "modal-l40s": ("l40s", 48, 1, 32.0, 128.0, "L40S"),
+        "modal-a100-80": ("a100-80", 80, 1, 32.0, 128.0, "A100-80GB"),
+        "modal-a100-80x2": ("a100-80", 80, 2, 64.0, 256.0, "A100-80GB:2"),
+        "modal-a100-80x4": ("a100-80", 80, 4, 64.0, 256.0, "A100-80GB:4"),
+        "modal-h100": ("h100", 80, 1, 32.0, 128.0, "H100"),
+        "modal-h100x2": ("h100", 80, 2, 64.0, 256.0, "H100:2"),
+    }
+    for sku_name, (gpu, vram_gb, gpus, cpu_cores, mem_gb, modal_gpu) in expected_specs.items():
+        spec = by_sku[sku_name]
+        assert spec.pool == "modal-free"
+        assert spec.gpu == gpu
+        assert spec.vram_gb == vram_gb
+        assert spec.gpus == gpus
+        assert spec.cpu_cores == pytest.approx(cpu_cores)
+        assert spec.mem_gb == pytest.approx(mem_gb)
+        assert spec.max_runtime_minutes == 1440
+        assert MODAL_SKU_GPU_MAP[sku_name] == modal_gpu
+
     assert by_sku["modal-l4"].units_per_hour == pytest.approx(0.95)
-
-    assert by_sku["modal-a100-80"].pool == "modal-free"
-    assert by_sku["modal-a100-80"].gpu == "a100-80"
-    assert by_sku["modal-a100-80"].vram_gb == 80
-    assert by_sku["modal-a100-80"].max_runtime_minutes == 1440
     assert by_sku["modal-a100-80"].units_per_hour == pytest.approx(2.95)
-
-    assert by_sku["modal-cpu"].pool == "modal-free"
-    assert by_sku["modal-cpu"].gpu == "none"
-    assert by_sku["modal-cpu"].vram_gb == 0
-    assert by_sku["modal-cpu"].max_runtime_minutes == 1440
     assert by_sku["modal-cpu"].units_per_hour == pytest.approx(0.25)
 
     custom = ModalProvider(
@@ -209,8 +231,17 @@ def test_quote_sku_selection_and_rejections(tmp_path: Path) -> None:
     assert q_l4.vram_gb == 24
     assert q_l4.extra["hourly_rate_usd"] == pytest.approx(0.95)
 
-    q_a100 = provider.quote(
+    q_l40s = provider.quote(
         JobSpec(entry=["python", "train.py"], resources=ResourceReq(min_vram_gb=48)),
+        state,
+        now=now,
+    )
+    assert isinstance(q_l40s, Quote)
+    assert q_l40s.sku == "modal-l40s"
+    assert q_l40s.vram_gb == 48
+
+    q_a100 = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(min_vram_gb=80)),
         state,
         now=now,
     )
@@ -218,6 +249,46 @@ def test_quote_sku_selection_and_rejections(tmp_path: Path) -> None:
     assert q_a100.sku == "modal-a100-80"
     assert q_a100.vram_gb == 80
     assert q_a100.extra["hourly_rate_usd"] == pytest.approx(2.95)
+
+    q_h100 = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="h100")),
+        state,
+        now=now,
+    )
+    assert isinstance(q_h100, Quote)
+    assert q_h100.sku == "modal-h100"
+
+    q_multi = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="a100-80", gpus=4)),
+        state,
+        now=now,
+    )
+    assert isinstance(q_multi, Quote)
+    assert q_multi.sku == "modal-a100-80x4"
+
+    q_high_cpu = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="l4", cpu=48, mem_gb=192)),
+        state,
+        now=now,
+    )
+    assert isinstance(q_high_cpu, Quote)
+    assert q_high_cpu.sku == "modal-l4x2"
+
+    rej_cpu = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="l4", cpu=128)),
+        state,
+        now=now,
+    )
+    assert isinstance(rej_cpu, Reject)
+    assert rej_cpu.reason == RejectReason.INSUFFICIENT_CPU
+
+    rej_mem = provider.quote(
+        JobSpec(entry=["python", "train.py"], resources=ResourceReq(gpu="l4", mem_gb=512)),
+        state,
+        now=now,
+    )
+    assert isinstance(rej_mem, Reject)
+    assert rej_mem.reason == RejectReason.INSUFFICIENT_MEM
 
     q_cpu = provider.quote(
         JobSpec(entry=["python", "prep.py"], resources=ResourceReq(gpu="none", min_vram_gb=0)),
@@ -506,3 +577,208 @@ def test_modal_provider_with_job_runner_end_to_end(tmp_path: Path) -> None:
     assert (Path(result.outputs_uri) / "COMMITTED").exists()
     assert (Path(result.outputs_uri) / "summary.txt").read_text(encoding="utf-8") == "done"
     assert result.metered["modal-free"] > 0.0
+
+
+def test_modal_cache_volume_and_env_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    import types
+
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "run.py").write_text("print('ok')\n", encoding="utf-8")
+
+    backend = FakeModalBackend(tmp_path / "remote", execute_locally=False)
+    provider = ModalProvider(backend=backend, cache_volume_name="gpupie-cache", cache_mount_path="/cache")
+    spec = JobSpec(
+        job_id="job-env-1",
+        entry=[sys.executable, "run.py"],
+        code=CodeRef(uri=str(code_dir)),
+        resources=ResourceReq(gpu="h100", gpus=2),
+        extra={
+            "env": {
+                "CUSTOM_FLAG": "enabled",
+                "MAGPIE_JOB_ID": "spoofed",
+                "MAGPIE_OUT": "/evil",
+            }
+        },
+    )
+    provider.launch(spec)
+    req = backend.requests[0]
+    assert req.sku == "modal-h100x2"
+    assert req.gpu == "H100:2"
+    assert req.cache_volume_name == "gpupie-cache"
+    assert req.cache_mount_path == "/cache"
+    assert req.env["HF_HOME"] == "/cache/hf"
+    assert req.env["PIP_CACHE_DIR"] == "/cache/pip"
+    assert req.env["TORCH_HOME"] == "/cache/torch"
+    assert req.env["GPUPIE_CACHE_DIR"] == "/cache"
+    assert req.env["CUSTOM_FLAG"] == "enabled"
+    assert req.env["MAGPIE_JOB_ID"] == "job-env-1"
+    assert "MAGPIE_OUT" not in req.env
+
+    no_cache_backend = FakeModalBackend(tmp_path / "remote_nc", execute_locally=False)
+    no_cache_provider = ModalProvider(backend=no_cache_backend, cache_volume_name=None)
+    no_cache_provider.launch(
+        JobSpec(
+            job_id="job-nc-1",
+            entry=[sys.executable, "run.py"],
+            code=CodeRef(uri=str(code_dir)),
+            resources=ResourceReq(gpu="l4"),
+        )
+    )
+    nc_req = no_cache_backend.requests[0]
+    assert nc_req.cache_volume_name is None
+    assert "HF_HOME" not in nc_req.env
+    assert "GPUPIE_CACHE_DIR" not in nc_req.env
+
+    captured_fn_kwargs: list[dict[str, Any]] = []
+    captured_spawn_args: list[tuple[Any, ...]] = []
+    captured_volumes: list[tuple[str, bool]] = []
+
+    def _make_fake_modal(*, with_volume: bool) -> Any:
+        class _FakeImage:
+            @classmethod
+            def debian_slim(cls, python_version: str) -> _FakeImage:
+                return cls()
+
+            def apt_install(self, *pkgs: str) -> _FakeImage:
+                return self
+
+            def pip_install(self, *pkgs: str) -> _FakeImage:
+                return self
+
+        class _FakeCall:
+            def get(self) -> dict[str, Any]:
+                return {"exec_status": "OK", "returncode": 0, "log_tail": "done", "files": {}, "elapsed_sec": 1.0}
+
+            def cancel(self) -> None:
+                pass
+
+        class _FakeRemoteFn:
+            def spawn(self, *args: Any) -> _FakeCall:
+                captured_spawn_args.append(args)
+                return _FakeCall()
+
+        class _FakeRunCtx:
+            def __enter__(self) -> None:
+                return None
+
+            def __exit__(self, *exc: Any) -> None:
+                return None
+
+        class _FakeApp:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def function(self, **kwargs: Any) -> Any:
+                captured_fn_kwargs.append(kwargs)
+                return lambda fn: _FakeRemoteFn()
+
+            def run(self, client: Any = None) -> _FakeRunCtx:
+                return _FakeRunCtx()
+
+        class _FakeClient:
+            @classmethod
+            def from_credentials(cls, token_id: str, token_secret: str) -> _FakeClient:
+                return cls()
+
+        mod = types.SimpleNamespace(App=_FakeApp, Image=_FakeImage, Client=_FakeClient)
+        if with_volume:
+            class _FakeVolume:
+                @classmethod
+                def from_name(cls, name: str, create_if_missing: bool = False) -> str:
+                    captured_volumes.append((name, create_if_missing))
+                    return f"vol:{name}"
+
+            mod.Volume = _FakeVolume
+        return mod
+
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-secret")
+
+    monkeypatch.setitem(sys.modules, "modal", _make_fake_modal(with_volume=True))
+    sdk_backend = SdkModalBackend(cache_volume_name="gpupie-cache", cache_mount_path="/cache")
+    sdk_provider = ModalProvider(backend=sdk_backend, cache_volume_name="gpupie-cache", cache_mount_path="/cache")
+    h1 = sdk_provider.launch(
+        JobSpec(
+            job_id="job-sdk-vol",
+            entry=[sys.executable, "run.py"],
+            code=CodeRef(uri=str(code_dir)),
+            resources=ResourceReq(gpu="l4"),
+        )
+    )
+    for _ in range(50):
+        if sdk_provider.poll(h1).state == AttemptState.SUCCEEDED:
+            break
+        time.sleep(0.02)
+    assert sdk_provider.poll(h1).state == AttemptState.SUCCEEDED
+    assert captured_volumes == [("gpupie-cache", True)]
+    assert captured_fn_kwargs[0]["volumes"] == {"/cache": "vol:gpupie-cache"}
+    assert captured_spawn_args[0][-3:] == (
+        MODAL_MAX_OUTPUT_FILE_BYTES,
+        MODAL_MAX_TOTAL_OUTPUT_BYTES,
+        MODAL_LOG_TAIL_CHARS,
+    )
+
+    captured_fn_kwargs.clear()
+    monkeypatch.setitem(sys.modules, "modal", _make_fake_modal(with_volume=False))
+    sdk_provider_novol = ModalProvider(
+        backend=SdkModalBackend(cache_volume_name="gpupie-cache"),
+        cache_volume_name="gpupie-cache",
+    )
+    h2 = sdk_provider_novol.launch(
+        JobSpec(
+            job_id="job-sdk-novol",
+            entry=[sys.executable, "run.py"],
+            code=CodeRef(uri=str(code_dir)),
+            resources=ResourceReq(gpu="l4"),
+        )
+    )
+    for _ in range(50):
+        if sdk_provider_novol.poll(h2).state == AttemptState.SUCCEEDED:
+            break
+        time.sleep(0.02)
+    assert sdk_provider_novol.poll(h2).state == AttemptState.SUCCEEDED
+    assert "volumes" not in captured_fn_kwargs[0]
+
+
+def test_modal_container_entry_standalone_honors_limits(tmp_path: Path) -> None:
+    import types
+
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "big.py").write_text(
+        "\n".join(
+            [
+                "import os, pathlib",
+                "out = pathlib.Path(os.environ['MAGPIE_OUT'])",
+                "(out / 'three_mb.bin').write_bytes(b'x' * (3 * 1024 * 1024))",
+                "print('A' * 12000)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bundle = pack_code_bundle(code_dir)
+    standalone_entry = types.FunctionType(
+        modal_container_entry.__code__,
+        {"__builtins__": __builtins__},
+        name="gpupie_modal_entry",
+        argdefs=modal_container_entry.__defaults__,
+    )
+    payload = standalone_entry(
+        bundle,
+        [sys.executable, "big.py"],
+        {"MAGPIE_JOB_ID": "job-limits", "MAGPIE_ATTEMPT": "1"},
+        {},
+        30.0,
+        None,
+        str(tmp_path / "work"),
+        (),
+    )
+    assert payload["exec_status"] == "OK"
+    assert "three_mb.bin" in payload["files"]
+    assert len(payload["files"]["three_mb.bin"]) == 3 * 1024 * 1024
+    assert len(payload["log_tail"]) >= 12000
