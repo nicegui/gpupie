@@ -1307,3 +1307,124 @@ def test_stop_modal_app_falls_back_to_venv_sibling_when_not_on_path(
     monkeypatch.setattr("gpupie.providers.modal.shutil.which", lambda _: None)
     assert stop_modal_app("ap-missing789") is False
     assert invoked_cmds == []
+
+
+def test_modal_rate_limit_classified_as_capacity_not_quota_exhausted() -> None:
+    from gpupie.providers.modal import _classify_modal_exception_signal
+
+    class ResourceExhaustedError(Exception):
+        pass
+
+    transient_cases = [
+        ResourceExhaustedError("App create rate limit exceeded. Please wait and retry."),
+        ResourceExhaustedError("rate_limit exceeded for workspace"),
+        RuntimeError("HTTP 429 Too Many Requests"),
+        RuntimeError("Please wait and retry your request"),
+    ]
+    for exc in transient_cases:
+        signal = _classify_modal_exception_signal(exc)
+        assert signal == "capacity_rate_limited"
+        assert classify_failure(None, str(exc), signal) == FailureClass.CAPACITY
+
+    quota_cases = [
+        ResourceExhaustedError("Out of free credit for this workspace"),
+        RuntimeError("Billing account suspended"),
+        RuntimeError("Workspace spending limit reached"),
+        RuntimeError("Monthly quota exceeded"),
+        RuntimeError("Insufficient funds"),
+    ]
+    for exc in quota_cases:
+        signal = _classify_modal_exception_signal(exc)
+        assert signal.startswith("quota_")
+        assert classify_failure(None, str(exc), signal) == FailureClass.QUOTA_EXHAUSTED
+
+
+def test_modal_app_create_rate_limit_does_not_exhaust_pool_for_24h(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types as _types
+
+    class ResourceExhaustedError(Exception):
+        pass
+
+    class _FakeImage:
+        @classmethod
+        def debian_slim(cls, python_version: str) -> _FakeImage:
+            return cls()
+
+        def apt_install(self, *pkgs: str) -> _FakeImage:
+            return self
+
+        def pip_install(self, *pkgs: str) -> _FakeImage:
+            return self
+
+    class _FakeRunCtx:
+        def __enter__(self) -> None:
+            raise ResourceExhaustedError("App create rate limit exceeded. Please wait and retry.")
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    class _FakeApp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def function(self, **kwargs: Any) -> Any:
+            return lambda fn: fn
+
+        def run(self, client: Any = None) -> _FakeRunCtx:
+            return _FakeRunCtx()
+
+    class _FakeClient:
+        @classmethod
+        def from_credentials(cls, token_id: str, token_secret: str) -> _FakeClient:
+            return cls()
+
+    class _FakeVolume:
+        @classmethod
+        def from_name(cls, name: str, create_if_missing: bool = False) -> str:
+            return f"vol:{name}"
+
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-secret")
+    monkeypatch.setitem(
+        sys.modules,
+        "modal",
+        _types.SimpleNamespace(App=_FakeApp, Image=_FakeImage, Client=_FakeClient, Volume=_FakeVolume),
+    )
+
+    code_dir = tmp_path / "rate_limit_code"
+    code_dir.mkdir()
+    (code_dir / "run.py").write_text("print('ok')\n", encoding="utf-8")
+
+    ledger = Ledger(tmp_path / "rate-limit.db")
+    ledger.upsert_pool(_modal_pool(granted=30.0, used_metered=11.25))
+    provider = ModalProvider(backend=SdkModalBackend())
+    router = Router(providers=[provider], ledger=ledger)
+    runner = JobRunner(
+        router=router,
+        ledger=ledger,
+        outputs_root=tmp_path / "outputs",
+        poll_interval_sec=0.01,
+    )
+
+    spec = JobSpec(
+        job_id="job-modal-rate-limit",
+        entry=[sys.executable, "run.py"],
+        code=CodeRef(uri=str(code_dir)),
+        resources=ResourceReq(gpu="l4", min_vram_gb=24),
+        max_minutes=30,
+    )
+    res = runner.run(spec)
+    assert res.status == "failed"
+    assert res.failure == FailureClass.CAPACITY
+    assert res.attempts[0].failure == FailureClass.CAPACITY
+    assert "rate limit exceeded" in res.attempts[0].log_tail.lower()
+
+    pool = ledger.get_pool("modal-free")
+    assert pool is not None
+    assert pool.exhausted_until is None
+    state = ledger.get_quota_state()
+    assert ("modal", "modal-l4") in state.cooldowns
+    assert state.cooldowns[("modal", "modal-l4")].reason == "CAPACITY"

@@ -886,16 +886,49 @@ def _modal_image(modal_mod: Any, packages: tuple[str, ...]) -> Any:
     return image
 
 
+_MODAL_AUTH_TOKENS = (
+    "auth",
+    "401",
+    "403",
+    "unauthorized",
+    "unauthenticated",
+    "forbidden",
+    "token",
+)
+_MODAL_RATE_LIMIT_TOKENS = (
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "too many requests",
+    "please wait and retry",
+    "429",
+)
+_MODAL_QUOTA_TOKENS = (
+    "credit",
+    "billing",
+    "spending limit",
+    "monthly quota",
+    "insufficient funds",
+    "insufficient balance",
+    "quota exhausted",
+    "quota exceeded",
+)
+_MODAL_DEADLINE_TOKENS = ("timeout", "deadline")
+_MODAL_CAPACITY_TOKENS = ("capacity", "unavailable", "resource_exhausted", "resourceexhausted")
+
+
 def _classify_modal_exception_signal(exc: Exception) -> str:
     name = type(exc).__name__.lower()
     text = f"{name}: {exc}".lower()
-    if any(tok in text for tok in ("auth", "401", "403", "unauthorized", "unauthenticated", "forbidden", "token")):
+    if any(tok in text for tok in _MODAL_AUTH_TOKENS):
         return f"auth_{name}"
-    if any(tok in text for tok in ("quota", "billing", "insufficient", "limit", "spending")):
+    if any(tok in text for tok in _MODAL_RATE_LIMIT_TOKENS):
+        return "capacity_rate_limited"
+    if any(tok in text for tok in _MODAL_QUOTA_TOKENS):
         return f"quota_{name}"
-    if any(tok in text for tok in ("timeout", "deadline")):
+    if any(tok in text for tok in _MODAL_DEADLINE_TOKENS):
         return f"deadline_{name}"
-    if any(tok in text for tok in ("capacity", "unavailable", "resource_exhausted")):
+    if any(tok in text for tok in _MODAL_CAPACITY_TOKENS):
         return f"capacity_{name}"
     return f"transient_{name}"
 
