@@ -1317,6 +1317,7 @@ def test_modal_rate_limit_classified_as_capacity_not_quota_exhausted() -> None:
 
     transient_cases = [
         ResourceExhaustedError("App create rate limit exceeded. Please wait and retry."),
+        ResourceExhaustedError("API token rate limit exceeded"),
         ResourceExhaustedError("rate_limit exceeded for workspace"),
         RuntimeError("HTTP 429 Too Many Requests"),
         RuntimeError("Please wait and retry your request"),
@@ -1326,10 +1327,29 @@ def test_modal_rate_limit_classified_as_capacity_not_quota_exhausted() -> None:
         assert signal == "capacity_rate_limited"
         assert classify_failure(None, str(exc), signal) == FailureClass.CAPACITY
 
+    token_bucket_exc = ResourceExhaustedError("token bucket exhausted")
+    token_bucket_signal = _classify_modal_exception_signal(token_bucket_exc)
+    assert not token_bucket_signal.startswith("auth_")
+    assert classify_failure(None, str(token_bucket_exc), token_bucket_signal) == FailureClass.CAPACITY
+
+    auth_cases = [
+        RuntimeError("Invalid token provided"),
+        RuntimeError("Expired token"),
+        RuntimeError("Missing token for workspace"),
+        RuntimeError("Unauthorized request"),
+        RuntimeError("Unauthenticated client"),
+        RuntimeError("Authentication failed"),
+    ]
+    for exc in auth_cases:
+        signal = _classify_modal_exception_signal(exc)
+        assert signal.startswith("auth_")
+        assert classify_failure(None, str(exc), signal) == FailureClass.AUTH
+
     quota_cases = [
         ResourceExhaustedError("Out of free credit for this workspace"),
         RuntimeError("Billing account suspended"),
         RuntimeError("Workspace spending limit reached"),
+        RuntimeError("Monthly spending cap reached"),
         RuntimeError("Monthly quota exceeded"),
         RuntimeError("Insufficient funds"),
     ]

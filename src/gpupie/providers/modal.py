@@ -888,12 +888,15 @@ def _modal_image(modal_mod: Any, packages: tuple[str, ...]) -> Any:
 
 _MODAL_AUTH_TOKENS = (
     "auth",
+    "authentication",
     "401",
     "403",
     "unauthorized",
     "unauthenticated",
     "forbidden",
-    "token",
+    "invalid token",
+    "expired token",
+    "missing token",
 )
 _MODAL_RATE_LIMIT_TOKENS = (
     "rate limit",
@@ -907,6 +910,7 @@ _MODAL_QUOTA_TOKENS = (
     "credit",
     "billing",
     "spending limit",
+    "spending cap",
     "monthly quota",
     "insufficient funds",
     "insufficient balance",
@@ -920,10 +924,10 @@ _MODAL_CAPACITY_TOKENS = ("capacity", "unavailable", "resource_exhausted", "reso
 def _classify_modal_exception_signal(exc: Exception) -> str:
     name = type(exc).__name__.lower()
     text = f"{name}: {exc}".lower()
-    if any(tok in text for tok in _MODAL_AUTH_TOKENS):
-        return f"auth_{name}"
     if any(tok in text for tok in _MODAL_RATE_LIMIT_TOKENS):
         return "capacity_rate_limited"
+    if any(tok in text for tok in _MODAL_AUTH_TOKENS):
+        return f"auth_{name}"
     if any(tok in text for tok in _MODAL_QUOTA_TOKENS):
         return f"quota_{name}"
     if any(tok in text for tok in _MODAL_DEADLINE_TOKENS):
