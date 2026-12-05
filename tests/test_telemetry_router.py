@@ -106,12 +106,49 @@ def test_compute_workload_signature_normalizes_volatile_args() -> None:
     s3 = JobSpec(entry=["python", "eval.py", "--seed", "42"])
     s4 = JobSpec(entry=["python", "-m", "pkg.train", "--seed", "7"])
     s5 = JobSpec(entry=["python", "train.py"], extra={"workload_key": "custom-key"})
+    s6 = JobSpec(
+        entry=["python", "train.py"],
+        extra={"workload_signature": "qstrategy:exp_alpha", "workload_key": "ignored-key"},
+    )
 
     assert compute_workload_signature(s1) == compute_workload_signature(s2)
     assert compute_workload_signature(s1) == "train.py"
     assert compute_workload_signature(s1) != compute_workload_signature(s3)
     assert compute_workload_signature(s4) == "m:pkg.train"
     assert compute_workload_signature(s5) == "custom-key"
+    assert compute_workload_signature(s6) == "qstrategy:exp_alpha"
+
+
+def test_compute_workload_signature_strips_shell_bootstrap_and_extracts_exp_name() -> None:
+    bootstrap = (
+        'export PATH="$HOME/.local/bin:$PATH"; '
+        'if ! command -v rclone >/dev/null 2>&1 && [ "$(uname -s)" = "Linux" ]; then '
+        'mkdir -p "$HOME/.local/bin" && python3 -c "import sys; sys.exit(0)" || true; '
+        "fi; "
+    )
+    postlude = (
+        '; rc=$?; if [ "$rc" -ne 0 ]; then '
+        'python3 -c "import sys; sys.exit(1)" 2>/dev/null && rc=0; '
+        'fi; exit "$rc"'
+    )
+    cmd_a = (
+        f"{bootstrap}python3 scripts/run_signal_experiment.py "
+        "--signal-module experiments.exp_a.signal:Signal "
+        f"--exp-name exp_a --mode full{postlude}"
+    )
+    cmd_b = (
+        f"{bootstrap}python3 scripts/run_signal_experiment.py "
+        "--signal-module experiments.exp_b.signal:Signal "
+        f"--exp-name=exp_b --mode full{postlude}"
+    )
+
+    sig_a = compute_workload_signature(JobSpec(entry=["bash", "-c", cmd_a]))
+    sig_b = compute_workload_signature(JobSpec(entry=["bash", "-c", cmd_b]))
+
+    assert sig_a == "run_signal_experiment.py:exp_a"
+    assert sig_b == "run_signal_experiment.py:exp_b"
+    assert sig_a != sig_b
+    assert not sig_a.startswith("export:")
 
 
 def test_anti_idle_gpu_guard_downgrades_vram_only_and_warns_pinned_gpu(tmp_path: Path) -> None:
@@ -193,14 +230,30 @@ def test_anti_idle_gpu_guard_downgrades_vram_only_and_warns_pinned_gpu(tmp_path:
     assert vram_only_spec.resources.gpu is None
     assert vram_only_spec.resources.min_vram_gb == 16
     assert plan.selected is not None
-    assert plan.selected.provider == "local"
-    assert plan.selected.sku == "local-cpu"
+    assert plan.selected.provider == "modal"
+    assert plan.selected.sku == "modal-l4"
     advice = plan.extra["telemetry_advice"]
     assert advice["idle_gpu_detected"] is True
-    assert advice["recommended_gpu"] == "none"
-    assert advice["recommended_min_vram_gb"] == 0
+    assert advice["recommended_gpu"] is None
+    assert advice["recommended_min_vram_gb"] == 1
     assert any("low GPU utilization" in w for w in advice["warnings"])
-    assert any("telemetry_calibrated" in r for r in plan.selected.reasons)
+
+    opt_in_spec = JobSpec(
+        entry=["python", "cpu_bound.py", "--seed", "999"],
+        resources=ResourceReq(min_vram_gb=16),
+        est_minutes=30,
+        max_minutes=60,
+        extra={"auto_downgrade_idle_gpu": True},
+    )
+    opt_in_plan = router.explain(opt_in_spec, now=now)
+    assert opt_in_plan.selected is not None
+    assert opt_in_plan.selected.provider == "local"
+    assert opt_in_plan.selected.sku == "local-cpu"
+    opt_in_advice = opt_in_plan.extra["telemetry_advice"]
+    assert opt_in_advice["idle_gpu_detected"] is True
+    assert opt_in_advice["recommended_gpu"] == "none"
+    assert opt_in_advice["recommended_min_vram_gb"] == 0
+    assert any("telemetry_calibrated" in r for r in opt_in_plan.selected.reasons)
 
     pinned_spec = JobSpec(
         entry=["python", "cpu_bound.py", "--seed", "1000"],
@@ -221,7 +274,7 @@ def test_anti_idle_gpu_guard_downgrades_vram_only_and_warns_pinned_gpu(tmp_path:
     disabled_spec = JobSpec(
         entry=["python", "cpu_bound.py", "--seed", "1001"],
         resources=ResourceReq(min_vram_gb=16),
-        extra={"disable_telemetry_feedback": True},
+        extra={"disable_telemetry_feedback": True, "auto_downgrade_idle_gpu": True},
     )
     disabled_plan = router.explain(disabled_spec, now=now)
     assert disabled_plan.selected is not None

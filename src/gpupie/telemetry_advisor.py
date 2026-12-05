@@ -19,6 +19,38 @@ _WRAPPER_EXECUTABLES = frozenset({"env", "uv", "poetry", "torchrun", "accelerate
 _WRAPPER_SUBCOMMANDS = frozenset({"run", "launch"})
 _PYTHON_NO_ARG_FLAGS = frozenset({"-u", "-B", "-O", "-OO", "-s", "-E", "-I", "-S", "-v", "-q"})
 _SCRIPT_EXTENSIONS = frozenset({".py", ".sh", ".bash", ".rb", ".pl", ".js", ".ts", ".mjs"})
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&"})
+_SHELL_BLOCK_OPENERS = frozenset({"if", "for", "while", "until", "case"})
+_SHELL_BLOCK_CLOSERS = frozenset({"fi", "done", "esac"})
+_SHELL_LEADING_KEYWORDS = frozenset({"then", "do", "else", "elif", "!"})
+_SHELL_PREAMBLE_COMMANDS = frozenset(
+    {
+        "export",
+        "unset",
+        "set",
+        "cd",
+        "mkdir",
+        "exit",
+        "return",
+        "true",
+        "false",
+        "echo",
+        "printf",
+        "source",
+        ".",
+        "umask",
+        "ulimit",
+        "trap",
+        "command",
+        "test",
+        "[",
+        "[[",
+    }
+)
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_IDENTITY_FLAGS = frozenset(
+    {"--exp-name", "--exp_name", "--experiment", "--experiment-name", "--experiment_name"}
+)
 
 
 def _is_numeric_token(token: str) -> bool:
@@ -29,8 +61,96 @@ def _is_numeric_token(token: str) -> bool:
         return False
 
 
+def _split_shell_statements(command: str) -> list[list[str]]:
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        raw_tokens = list(lexer)
+    except ValueError:
+        raw_tokens = command.split()
+
+    statements: list[list[str]] = []
+    current: list[str] = []
+    for tok in raw_tokens:
+        if tok in _SHELL_SEPARATORS:
+            if current:
+                statements.append(current)
+                current = []
+            continue
+        if tok.endswith(";") and len(tok) > 1:
+            current.append(tok[:-1])
+            statements.append(current)
+            current = []
+            continue
+        current.append(tok)
+    if current:
+        statements.append(current)
+    return statements
+
+
+def _strip_leading_assignments(tokens: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGNMENT_RE.match(tokens[idx]):
+        idx += 1
+    return tokens[idx:]
+
+
+def _is_preamble_statement(tokens: list[str]) -> bool:
+    stripped = _strip_leading_assignments(tokens)
+    if not stripped:
+        return True
+    head = Path(stripped[0]).name
+    return head in _SHELL_PREAMBLE_COMMANDS or head in _SHELL_BLOCK_OPENERS or head in _SHELL_BLOCK_CLOSERS
+
+
+def _statement_priority(tokens: list[str]) -> int:
+    stripped = _strip_leading_assignments(tokens)
+    if not stripped:
+        return 0
+    primary, _ = _extract_primary_target(stripped)
+    if primary.endswith(".py") or primary.startswith("m:"):
+        return 3
+    if primary.startswith("c:"):
+        return 1
+    return 2
+
+
 def _unwrap_shell_command(tokens: list[str]) -> list[str]:
     if len(tokens) >= 3 and Path(tokens[0]).name in _SHELL_EXECUTABLES and tokens[1] in {"-c", "-lc"}:
+        statements = _split_shell_statements(tokens[2])
+        if not statements:
+            return tokens
+
+        top_level_candidates: list[list[str]] = []
+        nested_candidates: list[list[str]] = []
+        depth = 0
+
+        for stmt in statements:
+            head = stmt[0]
+            if head in _SHELL_BLOCK_CLOSERS:
+                depth = max(0, depth - 1)
+                continue
+            if head in _SHELL_BLOCK_OPENERS:
+                depth += 1
+                continue
+
+            cleaned = list(stmt)
+            while cleaned and cleaned[0] in _SHELL_LEADING_KEYWORDS:
+                cleaned = cleaned[1:]
+            cleaned = _strip_leading_assignments(cleaned)
+            if not cleaned or _is_preamble_statement(cleaned):
+                continue
+
+            if depth == 0:
+                top_level_candidates.append(cleaned)
+            else:
+                nested_candidates.append(cleaned)
+
+        pool = top_level_candidates or nested_candidates
+        if pool:
+            best = max(pool, key=_statement_priority)
+            return best
+
         try:
             inner = shlex.split(tokens[2])
             if inner:
@@ -39,7 +159,7 @@ def _unwrap_shell_command(tokens: list[str]) -> list[str]:
             parts = tokens[2].split()
             if parts:
                 return parts
-    return tokens
+    return _strip_leading_assignments(tokens)
 
 
 def _extract_primary_target(tokens: list[str]) -> tuple[str, list[str]]:
@@ -78,7 +198,30 @@ def _extract_primary_target(tokens: list[str]) -> tuple[str, list[str]]:
     return "empty", []
 
 
+def _extract_identity_arg(rest: list[str]) -> str | None:
+    idx = 0
+    n = len(rest)
+    while idx < n:
+        tok = rest[idx]
+        if tok in _IDENTITY_FLAGS and idx + 1 < n:
+            val = rest[idx + 1].strip()
+            if val and not val.startswith("-"):
+                return val
+            idx += 2
+            continue
+        if tok.startswith("--") and "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag in _IDENTITY_FLAGS and val.strip():
+                return val.strip()
+        idx += 1
+    return None
+
+
 def _extract_stable_subcommands(rest: list[str]) -> list[str]:
+    identity = _extract_identity_arg(rest)
+    if identity:
+        return [identity]
+
     stable: list[str] = []
     idx = 0
     n = len(rest)
@@ -107,9 +250,10 @@ def _extract_stable_subcommands(rest: list[str]) -> list[str]:
 
 
 def compute_workload_signature(spec: JobSpec) -> str:
-    custom_key = spec.extra.get("workload_key")
-    if isinstance(custom_key, str) and custom_key.strip():
-        return custom_key.strip()
+    for key in ("workload_signature", "workload_key"):
+        custom_val = spec.extra.get(key)
+        if isinstance(custom_val, str) and custom_val.strip():
+            return custom_val.strip()
     if not spec.entry:
         return "empty"
     tokens = _unwrap_shell_command([t for t in spec.entry if t])
@@ -227,7 +371,10 @@ def advise_from_history(
             f"low GPU utilization ({stats.avg_gpu_util:.1f}% across {stats.gpu_sample_count} runs); "
             "consider routing to CPU"
         )
-        auto_downgrade = spec.extra.get("auto_downgrade_idle_gpu", True)
+        auto_downgrade = (
+            spec.extra.get("auto_downgrade_idle_gpu") is True
+            or spec.extra.get("allow_gpu_downgrade") is True
+        )
         if auto_downgrade and ((is_unpinned_gpu and spec.resources.min_vram_gb > 0) or auto_tune):
             advice.recommended_gpu = "none"
             advice.recommended_min_vram_gb = 0

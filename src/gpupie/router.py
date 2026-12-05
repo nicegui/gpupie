@@ -201,14 +201,30 @@ class Router:
         if advice.sample_count < 2:
             return spec, None
 
+        explicit_gpu_requested = (
+            spec.resources.min_vram_gb > 0
+            or spec.resources.gpu not in (None, "", "none")
+        )
+        allow_gpu_downgrade = (
+            spec.extra.get("auto_downgrade_idle_gpu") is True
+            or spec.extra.get("allow_gpu_downgrade") is True
+        )
+
         res_updates: dict[str, Any] = {}
         spec_updates: dict[str, Any] = {}
 
         if advice.recommended_gpu == "none" and advice.recommended_min_vram_gb == 0:
-            res_updates["gpu"] = "none"
-            res_updates["min_vram_gb"] = 0
+            if not explicit_gpu_requested or allow_gpu_downgrade:
+                res_updates["gpu"] = "none"
+                res_updates["min_vram_gb"] = 0
+            else:
+                advice.recommended_gpu = None
+                advice.recommended_min_vram_gb = None
+                advice.applied_overrides.pop("gpu", None)
+                advice.applied_overrides.pop("min_vram_gb", None)
         elif advice.recommended_min_vram_gb is not None:
-            res_updates["min_vram_gb"] = advice.recommended_min_vram_gb
+            if not explicit_gpu_requested or advice.recommended_min_vram_gb > 0 or allow_gpu_downgrade:
+                res_updates["min_vram_gb"] = advice.recommended_min_vram_gb
 
         if advice.calibrated_est_minutes is not None:
             clamped_est = min(advice.calibrated_est_minutes, spec.max_minutes)
