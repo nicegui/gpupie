@@ -10,6 +10,7 @@ from gpupie.models import (
     AttemptRecord,
     AttemptState,
     AttemptStatus,
+    FailureClass,
     Handle,
     JobSpec,
     JobState,
@@ -536,3 +537,271 @@ def test_webhook_notifier_and_low_pool_alerts(monkeypatch) -> None:
     assert len(alerts) == 1
     assert alerts[0]["pool"] == "low-pool"
     assert alerts[0]["remaining_ratio"] < 0.15
+
+
+def test_oom_retry_preserves_min_vram_floor_against_telemetry_calibration(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    ledger = Ledger(db_path=tmp_path / "oom_floor.db")
+    ledger.upsert_pool(Pool(name="local-default", provider="local", unit="none", granted=0.0))
+    ledger.upsert_pool(
+        Pool(
+            name="colab-cu",
+            provider="colab",
+            unit="cu",
+            granted=600.0,
+            rollover_days=90,
+            safety_cap_ratio=0.9,
+            cash_equiv_rate=0.1,
+            est_demand_per_day=5.0,
+        )
+    )
+    ledger.upsert_pool(
+        Pool(
+            name="modal-free",
+            provider="modal",
+            unit="usd",
+            granted=30.0,
+            safety_cap_ratio=0.9,
+            cash_equiv_rate=1.0,
+            est_demand_per_day=0.2,
+        )
+    )
+
+    local = _StubProvider(
+        ProviderCaps(
+            provider="local",
+            max_slots=2,
+            skus=[
+                SkuSpec(
+                    sku="local-cpu",
+                    pool="local-default",
+                    gpu="none",
+                    vram_gb=0,
+                    max_runtime_minutes=1440,
+                    units_per_hour=0.0,
+                )
+            ],
+        )
+    )
+    colab = _StubProvider(
+        ProviderCaps(
+            provider="colab",
+            max_slots=1,
+            skus=[
+                SkuSpec(
+                    sku="colab-a100",
+                    pool="colab-cu",
+                    gpu="a100-40",
+                    vram_gb=40,
+                    max_runtime_minutes=1440,
+                    units_per_hour=5.5,
+                    speed_factor=2.0,
+                )
+            ],
+        )
+    )
+    modal = _StubProvider(
+        ProviderCaps(
+            provider="modal",
+            max_slots=10,
+            skus=[
+                SkuSpec(
+                    sku="modal-l4",
+                    pool="modal-free",
+                    gpu="l4",
+                    vram_gb=24,
+                    max_runtime_minutes=1440,
+                    units_per_hour=0.8,
+                    speed_factor=1.0,
+                )
+            ],
+        )
+    )
+    router = Router(providers=[local, colab, modal], ledger=ledger)
+
+    for idx in range(2):
+        hist_spec = JobSpec(
+            job_id=f"hist-oom-{idx}",
+            entry=["python", "train_oom.py", "--seed", str(idx)],
+            resources=ResourceReq(min_vram_gb=16),
+            est_minutes=30,
+            max_minutes=120,
+        )
+        _seed_succeeded_attempt(
+            ledger,
+            hist_spec,
+            provider="modal",
+            sku="modal-l4",
+            pool="modal-free",
+            elapsed_sec=180.0,
+            gpu_util_avg=2.0,
+            vram_peak_gb=6.0,
+            finished_at=now - timedelta(hours=idx + 1),
+        )
+
+    retry_spec = JobSpec(
+        job_id="job-oom-retry-1",
+        entry=["python", "train_oom.py", "--seed", "99"],
+        resources=ResourceReq(min_vram_gb=25),
+        est_minutes=30,
+        max_minutes=120,
+        extra={"_attempt": 2, "auto_downgrade_idle_gpu": True},
+    )
+    ledger.create_job(retry_spec, state=JobState.RUNNING)
+    ledger.record_attempt(
+        AttemptRecord(
+            job_id=retry_spec.job_id,
+            attempt=1,
+            provider="modal",
+            sku="modal-l4",
+            pool="modal-free",
+            state=AttemptState.FAILED,
+            exit_code=1,
+            failure=FailureClass.OOM,
+            started_at=now - timedelta(minutes=5),
+            finished_at=now - timedelta(minutes=1),
+            elapsed_sec=240.0,
+        )
+    )
+
+    retry_plan = router.explain(retry_spec, now=now)
+    assert retry_plan.selected is not None
+    assert retry_plan.selected.provider == "colab"
+    assert retry_plan.selected.sku == "colab-a100"
+    assert any(
+        r.sku == "modal-l4" and r.reason == RejectReason.VRAM
+        for r in retry_plan.rejects
+    )
+    retry_advice = retry_plan.extra["telemetry_advice"]
+    assert retry_advice["recommended_gpu"] is None
+    assert retry_advice["recommended_min_vram_gb"] is None
+    assert "min_vram_gb" not in retry_advice["applied_overrides"]
+    assert "gpu" not in retry_advice["applied_overrides"]
+
+    explicit_floor_spec = JobSpec(
+        job_id="job-oom-floor-explicit",
+        entry=["python", "train_oom.py", "--seed", "100"],
+        resources=ResourceReq(min_vram_gb=40),
+        est_minutes=30,
+        max_minutes=120,
+        extra={"min_vram_floor": 25},
+    )
+    explicit_plan = router.explain(explicit_floor_spec, now=now)
+    assert explicit_plan.selected is not None
+    assert explicit_plan.selected.provider == "colab"
+    assert explicit_plan.selected.sku == "colab-a100"
+    assert explicit_plan.extra["telemetry_advice"]["recommended_min_vram_gb"] == 25
+    assert explicit_plan.extra["telemetry_advice"]["applied_overrides"]["min_vram_gb"] == 25
+
+
+def test_opt_in_cpu_downgrade_normalizes_multi_gpu_count(tmp_path: Path) -> None:
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    ledger = Ledger(db_path=tmp_path / "multi_gpu_downgrade.db")
+    ledger.upsert_pool(
+        Pool(
+            name="modal-free",
+            provider="modal",
+            unit="usd",
+            granted=30.0,
+            safety_cap_ratio=0.9,
+            cash_equiv_rate=1.0,
+            est_demand_per_day=1.0,
+        )
+    )
+
+    modal = _StubProvider(
+        ProviderCaps(
+            provider="modal",
+            max_slots=4,
+            skus=[
+                SkuSpec(
+                    sku="modal-cpu",
+                    pool="modal-free",
+                    gpu="none",
+                    gpus=1,
+                    vram_gb=0,
+                    max_runtime_minutes=1440,
+                    units_per_hour=0.05,
+                ),
+                SkuSpec(
+                    sku="modal-l4x2",
+                    pool="modal-free",
+                    gpu="l4",
+                    gpus=2,
+                    vram_gb=24,
+                    max_runtime_minutes=1440,
+                    units_per_hour=1.6,
+                ),
+            ],
+        )
+    )
+    router = Router(providers=[modal], ledger=ledger)
+
+    for idx in range(2):
+        hist_spec = JobSpec(
+            job_id=f"hist-multigpu-idle-{idx}",
+            entry=["python", "cpu_multi.py", "--seed", str(idx)],
+            resources=ResourceReq(min_vram_gb=16, gpus=2),
+        )
+        _seed_succeeded_attempt(
+            ledger,
+            hist_spec,
+            provider="modal",
+            sku="modal-l4x2",
+            pool="modal-free",
+            elapsed_sec=240.0,
+            gpu_util_avg=1.0,
+            vram_peak_gb=0.3,
+            cpu_util_avg=90.0,
+            finished_at=now - timedelta(hours=idx + 1),
+        )
+
+    spec = JobSpec(
+        entry=["python", "cpu_multi.py", "--seed", "77"],
+        resources=ResourceReq(min_vram_gb=16, gpus=2),
+        est_minutes=30,
+        max_minutes=60,
+        extra={"auto_downgrade_idle_gpu": True},
+    )
+    plan = router.explain(spec, now=now)
+    assert spec.resources.gpus == 2
+    assert plan.selected is not None
+    assert plan.selected.provider == "modal"
+    assert plan.selected.sku == "modal-cpu"
+    advice = plan.extra["telemetry_advice"]
+    assert advice["recommended_gpu"] == "none"
+    assert advice["recommended_min_vram_gb"] == 0
+    assert advice["applied_overrides"]["gpus"] == 1
+
+
+def test_compute_workload_signature_multiline_bash_and_skips_pip_install() -> None:
+    cmd_a = (
+        "set -euo pipefail\n"
+        "export PYTHONUNBUFFERED=1\n"
+        "python3 -m pip install -q torch numpy\n"
+        "python3 scripts/train.py --exp-name exp_a --lr 1e-4\n"
+    )
+    cmd_b = (
+        "set -euo pipefail\n"
+        "export PYTHONUNBUFFERED=1\n"
+        "python3 -m pip install -q torch numpy\n"
+        "python3 scripts/train.py --exp-name exp_b --lr 1e-4\n"
+    )
+    cmd_mod = "python -m pip install -q scipy && python -m pkg.train --seed 7"
+    cmd_cont = (
+        "set -e\n"
+        "python3 scripts/train.py \\\n"
+        "  --exp-name exp_cont \\\n"
+        "  --epochs 10"
+    )
+
+    sig_a = compute_workload_signature(JobSpec(entry=["bash", "-c", cmd_a]))
+    sig_b = compute_workload_signature(JobSpec(entry=["bash", "-c", cmd_b]))
+    sig_mod = compute_workload_signature(JobSpec(entry=["bash", "-c", cmd_mod]))
+    sig_cont = compute_workload_signature(JobSpec(entry=["bash", "-c", cmd_cont]))
+
+    assert sig_a == "train.py:exp_a"
+    assert sig_b == "train.py:exp_b"
+    assert sig_a != sig_b
+    assert sig_mod == "m:pkg.train"
+    assert sig_cont == "train.py:exp_cont"

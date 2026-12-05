@@ -19,7 +19,9 @@ _WRAPPER_EXECUTABLES = frozenset({"env", "uv", "poetry", "torchrun", "accelerate
 _WRAPPER_SUBCOMMANDS = frozenset({"run", "launch"})
 _PYTHON_NO_ARG_FLAGS = frozenset({"-u", "-B", "-O", "-OO", "-s", "-E", "-I", "-S", "-v", "-q"})
 _SCRIPT_EXTENSIONS = frozenset({".py", ".sh", ".bash", ".rb", ".pl", ".js", ".ts", ".mjs"})
-_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&"})
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n"})
+_SHELL_SEPARATOR_CHARS = frozenset({";", "&", "|", "\n"})
+_PIP_TARGETS = frozenset({"m:pip", "pip", "pip3"})
 _SHELL_BLOCK_OPENERS = frozenset({"if", "for", "while", "until", "case"})
 _SHELL_BLOCK_CLOSERS = frozenset({"fi", "done", "esac"})
 _SHELL_LEADING_KEYWORDS = frozenset({"then", "do", "else", "elif", "!"})
@@ -62,17 +64,24 @@ def _is_numeric_token(token: str) -> bool:
 
 
 def _split_shell_statements(command: str) -> list[list[str]]:
+    normalized = command.replace("\r\n", "\n").replace("\r", "\n").replace("\\\n", " ")
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer = shlex.shlex(normalized, posix=True, punctuation_chars=";&|\n")
+        lexer.whitespace = " \t"
         lexer.whitespace_split = True
         raw_tokens = list(lexer)
     except ValueError:
-        raw_tokens = command.split()
+        statements: list[list[str]] = []
+        for chunk in re.split(r"&&|\|\||[;&|\n]", normalized):
+            parts = chunk.split()
+            if parts:
+                statements.append(parts)
+        return statements
 
-    statements: list[list[str]] = []
+    statements = []
     current: list[str] = []
     for tok in raw_tokens:
-        if tok in _SHELL_SEPARATORS:
+        if tok in _SHELL_SEPARATORS or (tok and set(tok) <= _SHELL_SEPARATOR_CHARS):
             if current:
                 statements.append(current)
                 current = []
@@ -100,7 +109,10 @@ def _is_preamble_statement(tokens: list[str]) -> bool:
     if not stripped:
         return True
     head = Path(stripped[0]).name
-    return head in _SHELL_PREAMBLE_COMMANDS or head in _SHELL_BLOCK_OPENERS or head in _SHELL_BLOCK_CLOSERS
+    if head in _SHELL_PREAMBLE_COMMANDS or head in _SHELL_BLOCK_OPENERS or head in _SHELL_BLOCK_CLOSERS:
+        return True
+    primary, _ = _extract_primary_target(stripped)
+    return primary in _PIP_TARGETS
 
 
 def _statement_priority(tokens: list[str]) -> int:
@@ -108,6 +120,8 @@ def _statement_priority(tokens: list[str]) -> int:
     if not stripped:
         return 0
     primary, _ = _extract_primary_target(stripped)
+    if primary in _PIP_TARGETS:
+        return 0
     if primary.endswith(".py") or primary.startswith("m:"):
         return 3
     if primary.startswith("c:"):

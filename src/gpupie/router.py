@@ -5,6 +5,7 @@ from typing import Any
 
 from gpupie.ledger import Ledger
 from gpupie.models import (
+    FailureClass,
     JobSpec,
     Pool,
     Provider,
@@ -210,13 +211,17 @@ class Router:
             or spec.extra.get("allow_gpu_downgrade") is True
         )
 
+        oom_floor = self._resolve_oom_vram_floor(spec)
         res_updates: dict[str, Any] = {}
         spec_updates: dict[str, Any] = {}
 
         if advice.recommended_gpu == "none" and advice.recommended_min_vram_gb == 0:
-            if not explicit_gpu_requested or allow_gpu_downgrade:
+            if oom_floor == 0 and (not explicit_gpu_requested or allow_gpu_downgrade):
                 res_updates["gpu"] = "none"
                 res_updates["min_vram_gb"] = 0
+                if spec.resources.gpus > 1:
+                    res_updates["gpus"] = 1
+                    advice.applied_overrides["gpus"] = 1
             else:
                 advice.recommended_gpu = None
                 advice.recommended_min_vram_gb = None
@@ -224,7 +229,14 @@ class Router:
                 advice.applied_overrides.pop("min_vram_gb", None)
         elif advice.recommended_min_vram_gb is not None:
             if not explicit_gpu_requested or advice.recommended_min_vram_gb > 0 or allow_gpu_downgrade:
-                res_updates["min_vram_gb"] = advice.recommended_min_vram_gb
+                calibrated_vram = max(advice.recommended_min_vram_gb, oom_floor)
+                if oom_floor > 0 and calibrated_vram >= spec.resources.min_vram_gb:
+                    advice.recommended_min_vram_gb = None
+                    advice.applied_overrides.pop("min_vram_gb", None)
+                else:
+                    res_updates["min_vram_gb"] = calibrated_vram
+                    advice.recommended_min_vram_gb = calibrated_vram
+                    advice.applied_overrides["min_vram_gb"] = calibrated_vram
 
         if advice.calibrated_est_minutes is not None:
             clamped_est = min(advice.calibrated_est_minutes, spec.max_minutes)
@@ -236,6 +248,20 @@ class Router:
 
         effective_spec = spec.model_copy(update=spec_updates) if spec_updates else spec
         return effective_spec, advice
+
+    def _resolve_oom_vram_floor(self, spec: JobSpec) -> int:
+        floor = 0
+        for key in ("min_vram_floor", "_oom_min_vram_floor"):
+            raw = spec.extra.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                floor = max(floor, int(raw))
+        if spec.extra.get("oom_retried") is True or spec.extra.get("_oom_retried") is True:
+            floor = max(floor, spec.resources.min_vram_gb)
+        if spec.resources.min_vram_gb > floor and hasattr(self.ledger, "list_attempts"):
+            attempts = self.ledger.list_attempts(job_id=spec.job_id)
+            if any(attempt.failure == FailureClass.OOM for attempt in attempts):
+                floor = max(floor, spec.resources.min_vram_gb)
+        return floor
 
     def _annotate_selected_quote(
         self,
