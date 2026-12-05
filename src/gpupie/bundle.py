@@ -99,6 +99,17 @@ def _is_junk_filename(name: str) -> bool:
     return name == ".DS_Store" or name.startswith("._")
 
 
+def _is_sensitive_env_filename(name: str) -> bool:
+    lower = name.lower()
+    if lower == ".env.example":
+        return False
+    return lower == ".env" or lower.startswith(".env.")
+
+
+def _is_excluded_filename(name: str) -> bool:
+    return _is_junk_filename(name) or _is_sensitive_env_filename(name)
+
+
 def _normalize_arcname(raw: str) -> str:
     cleaned = str(raw).strip().strip("/")
     if not cleaned:
@@ -238,7 +249,7 @@ def pack_workspace_bundle(
             )
             current_dir = Path(dirpath)
             for filename in sorted(filenames):
-                if _is_junk_filename(filename):
+                if _is_excluded_filename(filename):
                     continue
                 file_path = current_dir / filename
                 if file_path.is_symlink():
@@ -266,7 +277,7 @@ def pack_workspace_bundle(
             if not candidate.exists() or candidate.is_symlink():
                 continue
             if candidate.is_file():
-                if _is_junk_filename(candidate.name):
+                if _is_excluded_filename(candidate.name):
                     continue
                 _collect_candidate_file(
                     candidate,
@@ -285,7 +296,7 @@ def pack_workspace_bundle(
                     )
                     current_dir = Path(dirpath)
                     for filename in sorted(filenames):
-                        if _is_junk_filename(filename):
+                        if _is_excluded_filename(filename):
                             continue
                         file_path = current_dir / filename
                         if file_path.is_symlink():
@@ -317,7 +328,7 @@ def pack_workspace_bundle(
             )
             current_dir = Path(dirpath)
             for filename in sorted(filenames):
-                if _is_junk_filename(filename):
+                if _is_excluded_filename(filename):
                     continue
                 file_path = current_dir / filename
                 if file_path.is_symlink():

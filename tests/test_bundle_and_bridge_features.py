@@ -448,3 +448,48 @@ def test_bundle_cache_hit_invalidation_and_clear(tmp_path: Path) -> None:
     bounded = get_bundle_cache_stats()
     assert bounded.entries == BUNDLE_CACHE_MAX_ENTRIES
     clear_bundle_cache()
+
+
+def test_bundle_excludes_dotenv_files_but_keeps_env_example(tmp_path: Path) -> None:
+    clear_bundle_cache()
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo / ".env").write_text("FEISHU_WEBHOOK_URL=https://secret\n", encoding="utf-8")
+    (repo / ".env.local").write_text("TOKEN=secret\n", encoding="utf-8")
+    (repo / ".env.production").write_text("API_KEY=secret\n", encoding="utf-8")
+    (repo / "sub" / ".env").write_text("NESTED=secret\n", encoding="utf-8")
+    (repo / ".env.example").write_text("FEISHU_WEBHOOK_URL=\n", encoding="utf-8")
+    (repo / "sub" / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+
+    pkg = tmp_path / "ext_pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg / ".env").write_text("PKG_SECRET=1\n", encoding="utf-8")
+    (pkg / ".env.example").write_text("PKG_EXAMPLE=1\n", encoding="utf-8")
+
+    for raw in (
+        pack_workspace_bundle(
+            repo,
+            include_paths=[".env", ".env.local", ".env.example", "sub"],
+            extra_packages={"ext": pkg},
+        ),
+        pack_code_bundle(
+            repo,
+            include_paths=[".env", ".env.local", ".env.example", "sub"],
+            extra_packages={"ext": pkg},
+        ),
+    ):
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+            names = set(tf.getnames())
+
+        assert "app.py" in names
+        assert ".env.example" in names
+        assert "sub/.env.example" in names
+        assert "ext/.env.example" in names
+        assert ".env" not in names
+        assert ".env.local" not in names
+        assert ".env.production" not in names
+        assert "sub/.env" not in names
+        assert "ext/.env" not in names
+    clear_bundle_cache()
