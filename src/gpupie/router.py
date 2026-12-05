@@ -85,6 +85,9 @@ class Router:
         return limits
 
     def explain(self, spec: JobSpec, now: datetime | None = None) -> RoutingPlan:
+        return self.plan(spec, now=now)
+
+    def plan(self, spec: JobSpec, now: datetime | None = None) -> RoutingPlan:
         ts = now or utc_now()
         state = self.ledger.get_quota_state(slot_limits=self.slot_limits(), now=ts)
         return self.explain_with_state(spec, state, now=ts)

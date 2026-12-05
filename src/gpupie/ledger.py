@@ -226,6 +226,8 @@ class Ledger:
                     PRIMARY KEY (job_id, attempt)
                 );
 
+                CREATE INDEX IF NOT EXISTS attempts_provider_sku ON attempts (provider, sku);
+
                 CREATE TABLE IF NOT EXISTS usage_events (
                     event_id TEXT PRIMARY KEY,
                     pool TEXT NOT NULL,
@@ -468,13 +470,18 @@ class Ledger:
     ) -> Cooldown:
         ts = now or utc_now()
         with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT failures FROM cooldowns WHERE provider = ? AND sku = ?",
+                "SELECT failures, until, reason FROM cooldowns WHERE provider = ? AND sku = ?",
                 (provider, sku),
             ).fetchone()
             failures = (existing["failures"] + 1) if existing is not None else 1
             delay_sec = min(max_sec, base_sec * (2 ** (failures - 1)))
             until = ts + timedelta(seconds=delay_sec)
+            if existing is not None and existing["reason"].startswith("rolling_fail_rate:"):
+                if existing["until"] >= _dt_to_iso(until):
+                    until = _iso_to_dt(existing["until"])
+                    reason = existing["reason"]
             conn.execute(
                 """
                 INSERT INTO cooldowns (provider, sku, until, failures, reason, extra_json)
@@ -493,6 +500,55 @@ class Ledger:
             failures=failures,
             reason=reason,
         )
+
+    def maybe_trip_rolling_cooldown(
+        self,
+        provider: str,
+        sku: str,
+        now: datetime | None = None,
+        window_minutes: int = 60,
+        min_attempts: int = 5,
+        fail_rate_threshold: float = 0.8,
+        cooldown_minutes: int = 30,
+    ) -> Cooldown | None:
+        ts = now or utc_now()
+        ts = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+        start = ts - timedelta(minutes=window_minutes)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT state, finished_at, started_at FROM attempts
+                WHERE provider = ? AND sku = ? AND state IN (?, ?) AND failure IS NOT ?
+                """,
+                (provider, sku, AttemptState.SUCCEEDED, AttemptState.FAILED, FailureClass.USER_ERROR),
+            )
+            total = failed_count = 0
+            for row in rows:
+                timestamp = _iso_to_dt(row["finished_at"] or row["started_at"])
+                if timestamp is not None and start <= timestamp <= ts:
+                    total += 1
+                    failed_count += row["state"] == AttemptState.FAILED
+
+            if not total or total < min_attempts or failed_count / total < fail_rate_threshold:
+                return None
+
+            reason = f"rolling_fail_rate:{failed_count}/{total}"
+            row = conn.execute(
+                """
+                INSERT INTO cooldowns (provider, sku, until, failures, reason)
+                VALUES (?, ?, ?, 0, ?)
+                ON CONFLICT(provider, sku) DO UPDATE SET
+                    until = MAX(cooldowns.until, excluded.until),
+                    reason = excluded.reason
+                RETURNING *
+                """,
+                (provider, sku, _dt_to_iso(ts + timedelta(minutes=cooldown_minutes)), reason),
+            ).fetchone()
+            return Cooldown(
+                provider=provider, sku=sku, until=_iso_to_dt(row["until"]),
+                failures=row["failures"], reason=reason, extra=json.loads(row["extra_json"]),
+            )
 
     def clear_cooldown(self, provider: str, sku: str) -> None:
         with self._connection() as conn:
@@ -934,6 +990,9 @@ class Ledger:
                     json.dumps(record.extra),
                 ),
             )
+
+        if record.state == AttemptState.FAILED and record.failure != FailureClass.USER_ERROR:
+            self.maybe_trip_rolling_cooldown(record.provider, record.sku, now=record.finished_at)
 
     def get_attempts(self, job_id: str) -> list[AttemptRecord]:
         with self._connection() as conn:
