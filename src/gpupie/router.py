@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from gpupie.ledger import Ledger
+from gpupie.ledger import PROVIDER_COOLDOWN_SKU, Ledger
 from gpupie.models import (
     FailureClass,
     JobSpec,
@@ -130,6 +130,17 @@ class Router:
                         provider=provider.name,
                         reason=RejectReason.COOLDOWN,
                         detail="provider circuit-broken after auth failure",
+                    )
+                )
+                continue
+
+            provider_cd = state.cooldowns.get((provider.name, PROVIDER_COOLDOWN_SKU))
+            if provider_cd is not None and provider_cd.until > ts:
+                rejects.append(
+                    Reject(
+                        provider=provider.name,
+                        reason=RejectReason.COOLDOWN,
+                        detail=f"provider cooldown until {provider_cd.until.isoformat()} ({provider_cd.reason})",
                     )
                 )
                 continue

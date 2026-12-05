@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sys
 import threading
 import time
@@ -55,6 +56,7 @@ class JobRunner:
         max_attempts: int = 8,
         default_lease_ttl_sec: int = 1800,
         notifier: WebhookNotifier | None = None,
+        transient_backoff_sec: float = 2.0,
     ) -> None:
         self.router = router
         self.ledger = ledger
@@ -64,6 +66,7 @@ class JobRunner:
         self.max_attempts = max_attempts
         self.default_lease_ttl_sec = default_lease_ttl_sec
         self.notifier = notifier if notifier is not None else WebhookNotifier()
+        self.transient_backoff_sec = max(0.0, float(transient_backoff_sec))
         self._lock = threading.Lock()
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_handles: dict[str, tuple[str, Handle]] = {}
@@ -675,7 +678,7 @@ class JobRunner:
                 self.ledger.record_attempt(record)
                 attempts.append(record)
 
-                if self._handle_failure(
+                if not self._handle_failure(
                     failure=failure,
                     quote_provider=quote.provider,
                     quote_sku=quote.sku,
@@ -685,13 +688,12 @@ class JobRunner:
                     excluded_skus=excluded_skus,
                     transient_counts=transient_counts,
                 ):
-                    if failure == FailureClass.OOM:
-                        if oom_retried:
-                            break
-                        oom_retried = True
-                        min_vram_floor = max(min_vram_floor, quote.vram_gb + 1)
-                    continue
-                break
+                    break
+                if failure == FailureClass.OOM:
+                    if oom_retried:
+                        break
+                    oom_retried = True
+                    min_vram_floor = max(min_vram_floor, quote.vram_gb + 1)
             except Exception as exc:
                 if handle is not None:
                     try:
@@ -736,6 +738,16 @@ class JobRunner:
                 with self._lock:
                     self._active_handles.pop(spec.job_id, None)
 
+            if (
+                failure == FailureClass.INFRA_TRANSIENT
+                and attempt_num < self.max_attempts
+                and self.transient_backoff_sec > 0
+            ):
+                delay = self.transient_backoff_sec * random.uniform(0.8, 1.2)
+                cancel_event.wait(timeout=delay)
+                if cancel_event.is_set():
+                    return self._finalize_cancelled(spec.job_id, attempts, metered, last_log_tail)
+
         result = RunResult(
             job_id=spec.job_id,
             status="failed",
@@ -773,6 +785,7 @@ class JobRunner:
             if transient_counts[key] >= 2:
                 self.ledger.record_cooldown(quote_provider, quote_sku, reason="INFRA_TRANSIENT", now=ts)
                 excluded_skus.add(key)
+            self.ledger.record_provider_transient(quote_provider, now=ts)
             return True
         if failure == FailureClass.QUOTA_EXHAUSTED:
             pool = self.ledger.get_pool(quote_pool)

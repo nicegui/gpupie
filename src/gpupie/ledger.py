@@ -32,6 +32,7 @@ from gpupie.models import (
 )
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "gpupie" / "ledger.db"
+PROVIDER_COOLDOWN_SKU = "*"
 
 
 def _dt_to_iso(value: datetime | None) -> str | None:
@@ -500,6 +501,60 @@ class Ledger:
             failures=failures,
             reason=reason,
         )
+
+    def record_provider_transient(
+        self,
+        provider: str,
+        now: datetime | None = None,
+        window_sec: int = 120,
+        threshold: int = 2,
+        cooldown_sec: int = 120,
+    ) -> Cooldown | None:
+        ts = now or utc_now()
+        ts = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+        start = ts - timedelta(seconds=window_sec)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT extra_json FROM cooldowns WHERE provider = ? AND sku = ?",
+                (provider, PROVIDER_COOLDOWN_SKU),
+            ).fetchone()
+            extra = json.loads(existing["extra_json"]) if existing is not None else {}
+            recent = []
+            for value in extra.get("recent_at", []):
+                timestamp = _iso_to_dt(value)
+                if timestamp is not None and timestamp >= start:
+                    recent.append(value)
+            recent.append(ts.isoformat())
+            extra["recent_at"] = recent
+
+            failures = len(recent)
+            tripped = failures >= threshold
+            until = ts + timedelta(seconds=cooldown_sec if tripped else -1)
+            reason = f"INFRA_TRANSIENT_PROVIDER:{failures}/{window_sec}s" if tripped else ""
+            conn.execute(
+                """
+                INSERT INTO cooldowns (provider, sku, until, failures, reason, extra_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(provider, sku) DO UPDATE SET
+                    until = excluded.until,
+                    failures = excluded.failures,
+                    reason = excluded.reason,
+                    extra_json = excluded.extra_json
+                """,
+                (provider, PROVIDER_COOLDOWN_SKU, _dt_to_iso(until), failures, reason, json.dumps(extra)),
+            )
+
+        if tripped:
+            return Cooldown(
+                provider=provider,
+                sku=PROVIDER_COOLDOWN_SKU,
+                until=until,
+                failures=failures,
+                reason=reason,
+                extra=extra,
+            )
+        return None
 
     def maybe_trip_rolling_cooldown(
         self,
