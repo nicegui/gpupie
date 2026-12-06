@@ -1567,7 +1567,15 @@ class GcpVmProvider:
         ]
         if self.use_iap:
             cmd.append("--tunnel-through-iap")
-        cmd.extend(["--command", remote_command])
+        cmd.extend(
+            [
+                "--quiet",
+                "--ssh-flag=-o StrictHostKeyChecking=no",
+                "--ssh-flag=-o UserKnownHostsFile=/dev/null",
+                "--command",
+                remote_command,
+            ]
+        )
         return self._run_cmd(cmd, input_text=input_text, timeout_sec=timeout_sec)
 
     def _describe_vm_status(self, zone: str | None = None) -> str:
