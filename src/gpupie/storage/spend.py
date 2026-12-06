@@ -68,23 +68,25 @@ def parse_time_window(
 
 
 def is_snapshot_reconcile(event: UsageEvent) -> bool:
+    if "reconcile_mode" in event.model_fields_set:
+        return event.reconcile_mode == "snapshot"
     mode = event.extra.get("reconcile_mode")
-    if mode == "snapshot" or event.extra.get("snapshot") is True:
-        return True
-    if mode == "delta":
-        return False
-    return event.job_id is None
+    if mode in ("delta", "snapshot"):
+        return mode == "snapshot"
+    return event.extra.get("snapshot") is True or event.reconcile_mode == "snapshot" or (
+        event.source == "reconciled" and event.job_id is None
+    )
 
 
 def is_actual_billing_event(event: UsageEvent) -> bool:
-    if event.source != "reconciled":
-        return False
-    if event.unit != "usd":
+    if "actual_billing" in event.model_fields_set or event.actual_billing:
+        return bool(event.actual_billing)
+    if event.source != "reconciled" or event.unit != "usd":
         return False
     billing_source = event.extra.get("billing_source")
-    if not isinstance(billing_source, str) or not billing_source.strip():
-        return False
-    return billing_source.strip().lower() not in ("estimated_local", "none")
+    return isinstance(billing_source, str) and billing_source.strip().lower() not in (
+        "", "estimated_local", "none"
+    )
 
 
 def combine_billing_sources(sources: list[BillingSource]) -> BillingSource:
@@ -108,7 +110,14 @@ def to_est_usd(units_val: float, unit: str, cash_equiv_rate: float) -> float:
 
 
 def row_to_usage_event(row: sqlite3.Row, fallback_ts: datetime) -> UsageEvent:
+    extra = json.loads(row["extra_json"] or "{}")
+    explicit = {}
+    if extra.get("reconcile_mode") in ("delta", "snapshot"):
+        explicit["reconcile_mode"] = extra["reconcile_mode"]
+    if isinstance(extra.get("actual_billing"), bool):
+        explicit["actual_billing"] = extra["actual_billing"]
     return UsageEvent(
+        **explicit,
         event_id=row["event_id"],
         pool=row["pool"],
         provider=row["provider"],
@@ -119,7 +128,7 @@ def row_to_usage_event(row: sqlite3.Row, fallback_ts: datetime) -> UsageEvent:
         unit=row["unit"],
         source=row["source"],
         recorded_at=iso_to_dt(row["recorded_at"]) or fallback_ts,
-        extra=json.loads(row["extra_json"] or "{}"),
+        extra=extra,
     )
 
 
@@ -415,6 +424,11 @@ class SpendStore:
         self.db = db
 
     def record_usage(self, event: UsageEvent) -> None:
+        extra_payload = dict(event.extra)
+        if "reconcile_mode" in event.model_fields_set or event.reconcile_mode == "snapshot":
+            extra_payload["reconcile_mode"] = event.reconcile_mode
+        if "actual_billing" in event.model_fields_set or event.actual_billing:
+            extra_payload["actual_billing"] = event.actual_billing
         with self.db.transaction() as conn:
             conn.execute(
                 """
@@ -434,7 +448,7 @@ class SpendStore:
                     event.unit,
                     event.source,
                     dt_to_iso(event.recorded_at),
-                    json.dumps(event.extra),
+                    json.dumps(extra_payload),
                 ),
             )
             if event.source == "metered":

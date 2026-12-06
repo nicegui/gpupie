@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 StoreURI = str
-GpuType = Literal["none", "mps", "t4", "l4", "a10", "a10g", "l40s", "a100-40", "a100-80", "h100"]
+KnownGpuType = Literal["none", "mps", "t4", "l4", "a10", "a10g", "l40s", "a100-40", "a100-80", "h100"]
+GpuType = KnownGpuType | str
 BillingSource = Literal["actual_api", "estimated_local", "mixed", "none"]
 
 
@@ -169,7 +171,7 @@ class QuotaState(BaseModel):
 class SkuSpec(BaseModel):
     sku: str
     pool: str
-    gpu: str = "none"
+    gpu: GpuType = "none"
     vram_gb: int = 0
     gpus: int = 1
     cpu_cores: float = 0.0
@@ -245,6 +247,7 @@ class Lease(BaseModel):
 
 class AttemptStatus(BaseModel):
     state: AttemptState
+    remote_handle_id: str | None = None
     exit_code: int | None = None
     provider_signal: str | None = None
     elapsed_sec: float = 0.0
@@ -285,6 +288,26 @@ class UsageEvent(BaseModel):
     source: Literal["metered", "reconciled"] = "metered"
     recorded_at: datetime = Field(default_factory=utc_now)
     extra: dict[str, Any] = Field(default_factory=dict)
+    reconcile_mode: Literal["delta", "snapshot"] = "delta"
+    actual_billing: bool = False
+
+    @model_validator(mode="after")
+    def derive_reconciliation(self) -> UsageEvent:
+        if "reconcile_mode" not in self.model_fields_set:
+            mode = self.extra.get("reconcile_mode")
+            if mode in ("delta", "snapshot"):
+                object.__setattr__(self, "reconcile_mode", mode)
+            elif self.extra.get("snapshot") is True or (self.source == "reconciled" and self.job_id is None):
+                object.__setattr__(self, "reconcile_mode", "snapshot")
+        if "actual_billing" not in self.model_fields_set:
+            actual = self.extra.get("actual_billing")
+            if isinstance(actual, bool):
+                object.__setattr__(self, "actual_billing", actual)
+            elif self.source == "reconciled" and self.unit == "usd":
+                billing_source = self.extra.get("billing_source")
+                if isinstance(billing_source, str) and billing_source.strip().lower() not in ("", "estimated_local", "none"):
+                    object.__setattr__(self, "actual_billing", True)
+        return self
 
 
 class SkuSpend(BaseModel):
@@ -353,6 +376,20 @@ class RunResult(BaseModel):
     metered: dict[str, float] = Field(default_factory=dict)
     log_tail: str = ""
     extra: dict[str, Any] = Field(default_factory=dict)
+
+
+@runtime_checkable
+class LeaseAwareProvider(Protocol):
+    def register_lease(self, lease: Lease) -> None: ...
+
+    def release_lease(self, runtime_or_lease_id: str) -> None: ...
+
+    def build_lease(self, handle: Handle, spec: JobSpec) -> Lease | None: ...
+
+
+@runtime_checkable
+class ReapableSlotProvider(Protocol):
+    def stop_reaped_slot(self, slot: Mapping[str, Any]) -> bool: ...
 
 
 @runtime_checkable
