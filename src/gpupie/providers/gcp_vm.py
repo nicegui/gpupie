@@ -40,6 +40,28 @@ from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetr
 GCP_VM_DEFAULT_PROJECT = "my-gcp-project"
 GCP_VM_DEFAULT_ZONE = "us-central1-c"
 GCP_VM_DEFAULT_INSTANCE = "gpupie-l4"
+GCP_VM_US_L4_ZONES: tuple[str, ...] = (
+    "us-west1-a",
+    "us-west1-b",
+    "us-west1-c",
+    "us-west4-a",
+    "us-west4-c",
+    "us-central1-a",
+    "us-central1-b",
+    "us-central1-c",
+    "us-east1-b",
+    "us-east1-c",
+    "us-east1-d",
+    "us-east4-a",
+    "us-east4-c",
+)
+GCP_VM_DEFAULT_BASE_SNAPSHOT = "gpupie-l4-base-snap"
+GCP_VM_DEFAULT_PROVISIONING_MODEL = "STANDARD"
+GCP_VM_VALID_PROVISIONING_MODELS: tuple[str, ...] = ("STANDARD", "SPOT")
+GCP_VM_DEFAULT_MACHINE_TYPE = "g2-standard-4"
+GCP_VM_DEFAULT_ACCELERATOR_SPEC = "type=nvidia-l4,count=1"
+GCP_VM_DEFAULT_BOOT_DISK_TYPE = "pd-balanced"
+GCP_VM_DEFAULT_BOOT_DISK_SIZE = "100GB"
 GCP_VM_DEFAULT_POOL_NAME = "gcp-cash"
 GCP_VM_DEFAULT_SKU_NAME = "gcp-l4"
 GCP_VM_DEFAULT_GPU = "l4"
@@ -95,12 +117,26 @@ _CAPACITY_ERROR_MARKERS: tuple[str, ...] = (
     "resource_pool_exhausted",
     "stockout",
     "does not have enough resources",
+    "currently unavailable in the",
 )
 
 _PREEMPT_ERROR_MARKERS: tuple[str, ...] = (
     "preempt",
     "evict",
     "reclaimed",
+)
+
+_ZONE_RE = re.compile(r"^[a-z]+-[a-z0-9]+-[a-z]$")
+_ZONE_TOKEN = r"(?<![\w-])[a-z]+-[a-z0-9]+-[a-z](?![\w-])"
+_QUOTED_ZONE = rf"""['"]?{_ZONE_TOKEN}['"]?"""
+_HINT_VALUES = re.compile(
+    rf"""['"]?zonesAvailable['"]?[ \t]*:[ \t]*(?:"""
+    rf"(?:\r?\n[ \t]*-[ \t]+{_QUOTED_ZONE}[ \t]*)+"
+    rf"|\[[^\]]*\]"
+    rf"|{_QUOTED_ZONE}(?:[ \t,]+{_QUOTED_ZONE})*)"
+    rf"|Consider trying your request in the\s+\(?(?:{_ZONE_TOKEN}"
+    rf"(?:[\s,]+(?:(?:or|and)\s+)?{_ZONE_TOKEN})*)\)?\s+zone(?:s|\(s\))?\b",
+    re.IGNORECASE,
 )
 
 _REMOTE_BOOTSTRAP_PY = """
@@ -337,6 +373,49 @@ def _parse_bool_env(raw: str | None, default: bool) -> bool:
     if cleaned in ("1", "true", "yes", "on"):
         return True
     return default
+
+
+def is_stockout_error(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(marker in lower for marker in _CAPACITY_ERROR_MARKERS)
+
+
+def parse_zones_available(
+    text: str, *, allowed_zones: Sequence[str] = GCP_VM_US_L4_ZONES
+) -> list[str]:
+    allowed = set(allowed_zones)
+    zones = (
+        zone.lower()
+        for hint in _HINT_VALUES.finditer(text)
+        for zone in re.findall(_ZONE_TOKEN, hint.group(), re.IGNORECASE)
+    )
+    return list(dict.fromkeys(zone for zone in zones if zone in allowed))
+
+
+def _prioritize_zones(queue: list[str], hints: Sequence[str]) -> list[str]:
+    return [zone for zone in hints if zone in queue] + [zone for zone in queue if zone not in hints]
+
+
+def _is_not_found_error(text: str) -> bool:
+    lower = text.lower()
+    return any(marker in lower for marker in ("was not found", "not found", "404"))
+
+
+def _resolve_provisioning_model(raw: str | None) -> str:
+    value = (raw or "").strip() or os.environ.get("GPUPIE_GCP_PROVISIONING_MODEL", "").strip()
+    model = value.upper() or GCP_VM_DEFAULT_PROVISIONING_MODEL
+    if model in {"ONDEMAND", "ON_DEMAND", "ON-DEMAND"}:
+        return "STANDARD"
+    if model not in GCP_VM_VALID_PROVISIONING_MODELS:
+        raise ValueError(f"Invalid GCP VM provisioning model: {model}")
+    return model
+
+
+def _parse_candidate_zones(raw: Sequence[str] | str | None) -> tuple[str, ...]:
+    if raw is None:
+        raw = os.environ.get("GPUPIE_GCP_CANDIDATE_ZONES", "")
+    zones = raw.split(",") if isinstance(raw, str) else raw
+    return tuple(dict.fromkeys(zone.strip() for zone in zones if zone.strip())) or GCP_VM_US_L4_ZONES
 
 
 def _parse_optional_float(raw: Any) -> float | None:
@@ -592,6 +671,7 @@ class _TrackedVmRun:
     log_tail: str = ""
     active: bool = True
     pending_auto_stop: bool = False
+    zone: str = ""
 
 
 class GcpVmProvider:
@@ -617,6 +697,14 @@ class GcpVmProvider:
         max_slots: int = GCP_VM_DEFAULT_MAX_SLOTS,
         use_iap: bool = True,
         auto_stop: bool | None = None,
+        enable_roaming: bool | None = None,
+        candidate_zones: Sequence[str] | None = None,
+        base_snapshot: str | None = None,
+        provisioning_model: str | None = None,
+        machine_type: str = GCP_VM_DEFAULT_MACHINE_TYPE,
+        accelerator_spec: str = GCP_VM_DEFAULT_ACCELERATOR_SPEC,
+        boot_disk_type: str = GCP_VM_DEFAULT_BOOT_DISK_TYPE,
+        boot_disk_size: str = GCP_VM_DEFAULT_BOOT_DISK_SIZE,
         ssh_ready_timeout_sec: float = GCP_VM_DEFAULT_SSH_READY_TIMEOUT_SEC,
         ssh_poll_interval_sec: float = GCP_VM_DEFAULT_SSH_POLL_INTERVAL_SEC,
         gcloud_bin: str = "gcloud",
@@ -665,6 +753,23 @@ class GcpVmProvider:
             if auto_stop is not None
             else _parse_bool_env(os.environ.get("GPUPIE_GCP_AUTO_STOP"), True)
         )
+        roaming_env = os.environ.get("GPUPIE_GCP_ROAMING", "").strip()
+        self.enable_roaming = (
+            bool(enable_roaming)
+            if enable_roaming is not None
+            else (_parse_bool_env(roaming_env, True) if roaming_env else runner is None)
+        )
+        self.candidate_zones = _parse_candidate_zones(candidate_zones)
+        self.base_snapshot = (
+            (base_snapshot or "").strip()
+            or os.environ.get("GPUPIE_GCP_BASE_SNAPSHOT", "").strip()
+            or GCP_VM_DEFAULT_BASE_SNAPSHOT
+        )
+        self.provisioning_model = _resolve_provisioning_model(provisioning_model)
+        self.machine_type = machine_type
+        self.accelerator_spec = accelerator_spec
+        self.boot_disk_type = boot_disk_type
+        self.boot_disk_size = boot_disk_size
         self.ssh_ready_timeout_sec = float(ssh_ready_timeout_sec)
         self.ssh_poll_interval_sec = float(ssh_poll_interval_sec)
         self.gcloud_bin = gcloud_bin
@@ -1090,16 +1195,18 @@ class GcpVmProvider:
                 pull_globs=pull_globs,
                 active=True,
                 pending_auto_stop=False,
+                zone=self.zone,
             )
         return handle
 
     def poll(self, h: Handle) -> AttemptStatus:
+        zone = self._resolve_zone(h)
         run_dir = self._resolve_run_dir(h)
         elapsed_sec = max(0.0, (utc_now() - h.started_at).total_seconds())
         remote_cmd = f"python3 -c {shlex.quote(_REMOTE_POLL_PY)} {shlex.quote(run_dir)} 200"
-        res = self._run_ssh(remote_cmd, timeout_sec=30.0)
+        res = self._run_ssh(remote_cmd, timeout_sec=30.0, zone=zone)
         if res.returncode != 0:
-            vm_status = self._describe_vm_status_safe()
+            vm_status = self._describe_vm_status_safe(zone=zone)
             if vm_status in _STOPPED_VM_STATES:
                 with self._lock:
                     tracked = self._runs.get(h.remote_id)
@@ -1120,7 +1227,7 @@ class GcpVmProvider:
                 if tracked is not None:
                     tracked.active = False
                     tracked.pending_auto_stop = False
-            self._maybe_stop_vm()
+            self._maybe_stop_vm(zone=zone)
             return AttemptStatus(
                 state=AttemptState.FAILED,
                 exit_code=None,
@@ -1159,7 +1266,7 @@ class GcpVmProvider:
                 if tracked is not None:
                     tracked.active = False
                     tracked.pending_auto_stop = False
-            self._maybe_stop_vm()
+            self._maybe_stop_vm(zone=zone)
             return AttemptStatus(
                 state=AttemptState.FAILED,
                 exit_code=raw_rc,
@@ -1180,7 +1287,7 @@ class GcpVmProvider:
             if tracked is not None:
                 tracked.active = False
                 tracked.pending_auto_stop = False
-        self._maybe_stop_vm()
+        self._maybe_stop_vm(zone=zone)
         return AttemptStatus(
             state=AttemptState.FAILED,
             exit_code=1,
@@ -1205,7 +1312,7 @@ class GcpVmProvider:
                 if tail > 0
                 else f"if [ -f {shlex.quote(log_path)} ]; then cat {shlex.quote(log_path)}; fi"
             )
-            res = self._run_ssh(cmd, timeout_sec=30.0)
+            res = self._run_ssh(cmd, timeout_sec=30.0, zone=self._resolve_zone(h))
             if res.returncode == 0 and res.stdout:
                 text = res.stdout
                 with self._lock:
@@ -1219,6 +1326,7 @@ class GcpVmProvider:
         return "\n".join(lines[-tail:]) if tail > 0 else "\n".join(lines)
 
     def fetch_outputs(self, h: Handle, dest: StoreURI) -> list[str]:
+        zone = self._resolve_zone(h)
         run_dir = self._resolve_run_dir(h)
         out_dir = f"{run_dir}/out"
         with self._lock:
@@ -1239,7 +1347,7 @@ class GcpVmProvider:
                 f"python3 -c {shlex.quote(_REMOTE_FETCH_OUTPUTS_PY)} "
                 f"{shlex.quote(out_dir)} {shlex.quote(json.dumps(pull_globs))}"
             )
-            res = self._run_ssh(remote_cmd, timeout_sec=120.0)
+            res = self._run_ssh(remote_cmd, timeout_sec=120.0, zone=zone)
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
                 _raise_for_gcloud_error("ssh fetch_outputs", detail)
@@ -1276,9 +1384,10 @@ class GcpVmProvider:
                 if tracked is not None:
                     tracked.active = False
                     tracked.pending_auto_stop = False
-            self._maybe_stop_vm()
+            self._maybe_stop_vm(zone=zone)
 
     def cancel(self, h: Handle) -> None:
+        zone = self._resolve_zone(h)
         run_dir = self._resolve_run_dir(h)
         with self._lock:
             tracked = self._runs.get(h.remote_id)
@@ -1302,7 +1411,7 @@ class GcpVmProvider:
         kill_parts.append(
             f"if [ -f {shlex.quote(log_path)} ]; then tail -n 200 {shlex.quote(log_path)}; fi"
         )
-        res = self._run_ssh("; ".join(kill_parts), timeout_sec=30.0)
+        res = self._run_ssh("; ".join(kill_parts), timeout_sec=30.0, zone=zone)
 
         with self._lock:
             tracked = self._runs.get(h.remote_id)
@@ -1312,10 +1421,19 @@ class GcpVmProvider:
                 tracked.active = False
                 tracked.pending_auto_stop = False
 
-        self._maybe_stop_vm()
+        self._maybe_stop_vm(zone=zone)
 
     def reap_orphans(self) -> list[str]:
-        status = self._describe_vm_status()
+        if self.enable_roaming:
+            active_zone, status, _ = self._discover_existing_instance()
+            if active_zone is not None:
+                self.zone = active_zone
+            if status is None:
+                return []
+            if status == "UNKNOWN":
+                status = self._describe_vm_status()
+        else:
+            status = self._describe_vm_status()
         if status != "RUNNING":
             return []
         with self._lock:
@@ -1342,7 +1460,16 @@ class GcpVmProvider:
         return []
 
     def reconcile_usage(self) -> list[UsageEvent]:
-        status = self._describe_vm_status()
+        if self.enable_roaming:
+            active_zone, status, _ = self._discover_existing_instance()
+            if active_zone is not None:
+                self.zone = active_zone
+            if status == "UNKNOWN":
+                status = self._describe_vm_status()
+            if status is None:
+                status = "ABSENT"
+        else:
+            status = self._describe_vm_status()
         if not status:
             raise InfraTransientError(
                 f"gcloud instances describe returned empty status for {self.instance}",
@@ -1425,6 +1552,7 @@ class GcpVmProvider:
         *,
         input_text: str | None = None,
         timeout_sec: float | None = None,
+        zone: str | None = None,
     ) -> CommandResult:
         cmd: list[str] = [
             self.gcloud_bin,
@@ -1434,14 +1562,14 @@ class GcpVmProvider:
             "--project",
             self.project,
             "--zone",
-            self.zone,
+            self.zone if zone is None else zone,
         ]
         if self.use_iap:
             cmd.append("--tunnel-through-iap")
         cmd.extend(["--command", remote_command])
         return self._run_cmd(cmd, input_text=input_text, timeout_sec=timeout_sec)
 
-    def _describe_vm_status(self) -> str:
+    def _describe_vm_status(self, zone: str | None = None) -> str:
         res = self._run_cmd(
             [
                 self.gcloud_bin,
@@ -1452,7 +1580,7 @@ class GcpVmProvider:
                 "--project",
                 self.project,
                 "--zone",
-                self.zone,
+                self.zone if zone is None else zone,
                 "--format=value(status)",
             ],
             timeout_sec=30.0,
@@ -1462,13 +1590,95 @@ class GcpVmProvider:
             _raise_for_gcloud_error("compute instances describe", detail)
         return res.stdout.strip().upper()
 
-    def _describe_vm_status_safe(self) -> str:
+    def _describe_vm_status_safe(self, zone: str | None = None) -> str:
         try:
-            return self._describe_vm_status()
+            return self._describe_vm_status(zone=zone)
         except Exception:
             return ""
 
+    def _discover_existing_instance(self) -> tuple[str | None, str | None, str | None]:
+        res = self._run_cmd(
+            [
+                self.gcloud_bin,
+                "compute",
+                "instances",
+                "list",
+                f"--project={self.project}",
+                f"--filter=name={self.instance}",
+                "--format=json",
+            ],
+            timeout_sec=60.0,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+            if _classify_gcloud_error(detail)[0] == FailureClass.AUTH:
+                _raise_for_gcloud_error("compute instances list", detail)
+            return None, "UNKNOWN", None
+        try:
+            items = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return None, "UNKNOWN", None
+        if not isinstance(items, list):
+            return None, "UNKNOWN", None
+        if not items:
+            return None, None, None
+        instances = [item for item in items if isinstance(item, dict)]
+        if not instances:
+            return None, "UNKNOWN", None
+        item = next((item for item in instances if item.get("name") == self.instance), instances[0])
+        raw_zone = str(item.get("zone") or "").rsplit("/", 1)[-1]
+        zone = raw_zone if _ZONE_RE.fullmatch(raw_zone) else None
+        status = str(item.get("status") or "UNKNOWN").upper()
+        scheduling = item.get("scheduling")
+        raw_model = scheduling.get("provisioningModel") if isinstance(scheduling, dict) else None
+        model = str(raw_model or "").upper()
+        return zone, status, model if model in GCP_VM_VALID_PROVISIONING_MODELS else None
+
+    def _delete_instance(self, zone: str) -> CommandResult:
+        return self._run_cmd(
+            [
+                self.gcloud_bin,
+                "compute",
+                "instances",
+                "delete",
+                self.instance,
+                f"--project={self.project}",
+                f"--zone={zone}",
+                "--quiet",
+            ],
+            timeout_sec=300.0,
+        )
+
+    def _build_create_cmd(self, zone: str) -> list[str]:
+        cmd = [
+            self.gcloud_bin,
+            "compute",
+            "instances",
+            "create",
+            self.instance,
+            f"--project={self.project}",
+            f"--zone={zone}",
+            f"--source-snapshot={self.base_snapshot}",
+            f"--machine-type={self.machine_type}",
+            f"--accelerator={self.accelerator_spec}",
+            "--maintenance-policy=TERMINATE",
+            f"--provisioning-model={self.provisioning_model}",
+        ]
+        if self.provisioning_model == "SPOT":
+            cmd.append("--instance-termination-action=STOP")
+        cmd.extend(
+            [
+                f"--boot-disk-type={self.boot_disk_type}",
+                f"--boot-disk-size={self.boot_disk_size}",
+                "--scopes=https://www.googleapis.com/auth/cloud-platform",
+                "--quiet",
+            ]
+        )
+        return cmd
+
     def _ensure_vm_running(self) -> bool:
+        if self.enable_roaming:
+            return self._ensure_roaming_vm_running()
         status = self._describe_vm_status()
         if status == "RUNNING":
             return False
@@ -1504,6 +1714,93 @@ class GcpVmProvider:
             provider_signal="transient_unexpected_vm_status",
         )
 
+    def _ensure_roaming_vm_running(self) -> bool:
+        old_zone, status, existing_model = self._discover_existing_instance()
+        model_mismatch = (
+            old_zone is not None
+            and existing_model is not None
+            and existing_model != self.provisioning_model
+        )
+        if old_zone is not None and status == "RUNNING" and not model_mismatch:
+            self.zone = old_zone
+            return False
+        if old_zone is not None and status in _TRANSITION_VM_STATES and not model_mismatch:
+            self.zone = old_zone
+            self._wait_for_ssh_ready(stop_on_timeout=False)
+            return False
+
+        skip_zones: set[str] = set()
+        hints: list[str] = []
+        tried_zones: set[str] = set()
+        last_detail = ""
+        if (old_zone is not None and not model_mismatch) or (
+            old_zone is None and status == "UNKNOWN" and self.zone
+        ):
+            start_zone = old_zone or self.zone
+            tried_zones.add(start_zone)
+            start_res = self._run_cmd(
+                [
+                    self.gcloud_bin,
+                    "compute",
+                    "instances",
+                    "start",
+                    self.instance,
+                    "--project",
+                    self.project,
+                    "--zone",
+                    start_zone,
+                    "--quiet",
+                ],
+                timeout_sec=180.0,
+            )
+            if start_res.returncode == 0:
+                self.zone = start_zone
+                self._wait_for_ssh_ready(stop_on_timeout=True)
+                return True
+            combined = f"{start_res.stdout}\n{start_res.stderr}"
+            last_detail = (start_res.stderr or start_res.stdout or f"exit code {start_res.returncode}").strip()
+            if is_stockout_error(combined) or _is_not_found_error(combined):
+                hints = parse_zones_available(combined, allowed_zones=self.candidate_zones)
+                skip_zones.add(start_zone)
+                if _is_not_found_error(combined):
+                    old_zone = None
+            else:
+                _raise_for_gcloud_error("compute instances start", last_detail)
+
+        if old_zone is not None:
+            self._delete_instance(old_zone)
+        roam_zones = [zone for zone in self.candidate_zones if zone not in skip_zones]
+        if (old_zone is None or model_mismatch) and self.zone in roam_zones:
+            roam_zones.remove(self.zone)
+            roam_zones.insert(0, self.zone)
+        queue = _prioritize_zones(roam_zones, hints)
+        if model_mismatch and old_zone in self.candidate_zones and old_zone not in queue:
+            queue.append(old_zone)
+
+        while queue:
+            zone = queue.pop(0)
+            tried_zones.add(zone)
+            create_res = self._run_cmd(self._build_create_cmd(zone), timeout_sec=300.0)
+            if create_res.returncode == 0:
+                self.zone = zone
+                self._wait_for_ssh_ready(stop_on_timeout=True)
+                return True
+            combined = f"{create_res.stdout}\n{create_res.stderr}"
+            last_detail = (create_res.stderr or create_res.stdout or f"exit code {create_res.returncode}").strip()
+            if any(marker in combined.lower() for marker in ("already exists", "failed to start", "broken", "partially")):
+                self._delete_instance(zone)
+            if is_stockout_error(combined):
+                new_hints = parse_zones_available(combined, allowed_zones=self.candidate_zones)
+                queue = _prioritize_zones(queue, new_hints)
+            else:
+                _raise_for_gcloud_error("compute instances create", last_detail)
+
+        raise GcpVmProviderError(
+            f"All candidate GCP L4 zones hit stockout for {self.instance} ({len(tried_zones)} zones tried): {last_detail}",
+            failure_class=FailureClass.CAPACITY,
+            provider_signal="capacity_gcp_vm",
+        )
+
     def _wait_for_ssh_ready(self, *, stop_on_timeout: bool) -> None:
         deadline = self._monotonic() + max(0.0, self.ssh_ready_timeout_sec)
         last_detail = ""
@@ -1521,7 +1818,7 @@ class GcpVmProvider:
                 )
             self._sleep(self.ssh_poll_interval_sec)
 
-    def _maybe_stop_vm(self) -> bool:
+    def _maybe_stop_vm(self, zone: str | None = None) -> bool:
         if not self.auto_stop:
             return False
         with self._lock:
@@ -1538,12 +1835,19 @@ class GcpVmProvider:
                 "--project",
                 self.project,
                 "--zone",
-                self.zone,
+                self.zone if zone is None else zone,
                 "--quiet",
             ],
             timeout_sec=180.0,
         )
         return stop_res.returncode == 0
+
+    def _resolve_zone(self, h: Handle) -> str:
+        with self._lock:
+            tracked = self._runs.get(h.remote_id)
+            if tracked is not None and tracked.zone:
+                return tracked.zone
+        return str(h.extra.get("zone") or self.zone)
 
     def _resolve_run_dir(self, h: Handle) -> str:
         with self._lock:

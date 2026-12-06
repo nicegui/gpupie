@@ -28,8 +28,14 @@ from gpupie.models import (
 from gpupie.providers.gcp_vm import (
     AuthError,
     CommandResult,
+    GCP_VM_US_L4_ZONES,
     GcpVmProvider,
+    GcpVmProviderError,
     InfraTransientError,
+    _parse_candidate_zones,
+    _resolve_provisioning_model,
+    is_stockout_error,
+    parse_zones_available,
 )
 
 
@@ -425,7 +431,10 @@ def test_failure_poll_and_cancel_auto_stop_immediately() -> None:
     assert provider.logs(h_cancel) == "cancelled tail"
 
 
-def test_reap_orphans_stops_idle_running_vm_and_preserves_active_job() -> None:
+def test_reap_orphans_stops_idle_running_vm_and_preserves_active_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GPUPIE_GCP_ZONE", raising=False)
     vm_status = {"value": "RUNNING"}
     stop_calls: list[list[str]] = []
 
@@ -539,4 +548,378 @@ def test_ssh_timeout_stops_started_vm_and_auto_stop_false_preserves_vm(tmp_path:
     assert provider_keep.poll(h).state == AttemptState.SUCCEEDED
     assert provider_keep.fetch_outputs(h, str(tmp_path / "out")) == []
     assert stop_calls == []
+
+
+def _instance_list(
+    zone: str = "us-west1-a", status: str = "RUNNING", model: str = "STANDARD"
+) -> CommandResult:
+    return CommandResult(
+        0,
+        stdout=json.dumps([
+            {
+                "name": "gpupie-l4",
+                "zone": f"https://www.googleapis.com/compute/v1/projects/my-gcp-project/zones/{zone}",
+                "status": status,
+                "scheduling": {"provisioningModel": model},
+            }
+        ]),
+    )
+
+
+def _command_zone(cmd: list[str]) -> str:
+    if "--zone" in cmd:
+        return cmd[cmd.index("--zone") + 1]
+    return next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--zone="))
+
+
+@pytest.mark.parametrize("status", ["RUNNING", "TERMINATED", "STAGING"])
+def test_roaming_discovers_existing_vm_and_keeps_run_zone(status: str) -> None:
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+            assert cmd[4:] == ["--project=my-gcp-project", "--filter=name=gpupie-l4", "--format=json"]
+            return _instance_list(status=status)
+        assert _command_zone(cmd) == "us-west1-a"
+        if cmd[:4] == ["gcloud", "compute", "instances", "start"]:
+            assert status == "TERMINATED"
+            return CommandResult(0)
+        if cmd[:4] == ["gcloud", "compute", "instances", "stop"]:
+            return CommandResult(0)
+        if cmd[:3] == ["gcloud", "compute", "ssh"]:
+            if cmd[-1] == "echo ready":
+                assert status != "RUNNING"
+                return CommandResult(0, stdout="ready")
+            if input_text is not None:
+                return CommandResult(0, stdout='{"pid": 123}')
+            if "kill -TERM" in cmd[-1]:
+                return CommandResult(0, stdout="cancelled")
+            if "tail -n" in cmd[-1]:
+                return CommandResult(0, stdout="running")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    runner = FakeCommandRunner(handler)
+    provider = GcpVmProvider(runner=runner, enable_roaming=True, project="my-gcp-project")
+    handle = provider.launch(_make_spec(extra={"skip_code_bundle": True}))
+    assert provider.zone == handle.extra["zone"] == "us-west1-a"
+    assert provider._runs[handle.remote_id].zone == "us-west1-a"
+    provider.zone = "us-central1-b"
+    handle.extra["zone"] = "us-east1-b"
+    assert provider.logs(handle) == "running"
+    provider.cancel(handle)
+    assert sum(cmd[3] == "start" for cmd, _ in runner.calls) == (status == "TERMINATED")
+    assert runner.calls[-1][0][3] == "stop"
+
+
+def test_roaming_stockout_hint_create_poll_fetch_and_stop(tmp_path: Path) -> None:
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+            return _instance_list("us-central1-b", "TERMINATED")
+        if cmd[:4] == ["gcloud", "compute", "instances", "start"]:
+            assert _command_zone(cmd) == "us-central1-b"
+            return CommandResult(1, stdout='zonesAvailable: ["us-east1-b"]', stderr="ZONE_RESOURCE_POOL_EXHAUSTED")
+        if cmd[:4] == ["gcloud", "compute", "instances", "delete"]:
+            assert _command_zone(cmd) == "us-central1-b"
+            assert "--project=my-gcp-project" in cmd
+            assert "--quiet" in cmd
+            return CommandResult(0)
+        assert _command_zone(cmd) == "us-east1-b"
+        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
+            assert set(cmd[5:]) == {
+                "--project=my-gcp-project",
+                "--zone=us-east1-b",
+                "--source-snapshot=gpupie-l4-base-snap",
+                "--machine-type=g2-standard-4",
+                "--accelerator=type=nvidia-l4,count=1",
+                "--maintenance-policy=TERMINATE",
+                "--provisioning-model=STANDARD",
+                "--boot-disk-type=pd-balanced",
+                "--boot-disk-size=100GB",
+                "--scopes=https://www.googleapis.com/auth/cloud-platform",
+                "--quiet",
+            }
+            return CommandResult(0)
+        if cmd[:4] == ["gcloud", "compute", "instances", "stop"]:
+            return CommandResult(0)
+        if cmd[:3] == ["gcloud", "compute", "ssh"]:
+            if cmd[-1] == "echo ready":
+                return CommandResult(0, stdout="ready")
+            if input_text is not None:
+                return CommandResult(0, stdout='{"pid": 123}')
+            if ".exit_code" in cmd[-1]:
+                return CommandResult(0, stdout='{"exit_code": 0, "alive": false, "log_tail": "done"}')
+            if "fnmatch" in cmd[-1]:
+                return CommandResult(0, stdout=json.dumps({"result.txt": base64.b64encode(b"result").decode()}))
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    runner = FakeCommandRunner(handler)
+    provider = GcpVmProvider(
+        runner=runner,
+        enable_roaming=True,
+        project="my-gcp-project",
+        zone="us-central1-b",
+        candidate_zones=["us-west1-a", "us-central1-b", "us-east1-b"],
+    )
+    handle = provider.launch(_make_spec(extra={"skip_code_bundle": True}))
+    assert provider.zone == handle.extra["zone"] == "us-east1-b"
+    assert [cmd[3] for cmd, _ in runner.calls[:4]] == ["list", "start", "delete", "create"]
+    provider.zone = "us-west1-a"
+    assert provider.poll(handle).state == AttemptState.SUCCEEDED
+    assert provider.logs(handle) == "done"
+    assert not any(cmd[3] == "stop" for cmd, _ in runner.calls)
+    assert provider.fetch_outputs(handle, str(tmp_path)) == ["result.txt"]
+    assert (tmp_path / "result.txt").read_text() == "result"
+    assert runner.calls[-1][0][3] == "stop"
+
+
+@pytest.mark.parametrize("model,existing_model", [("SPOT", None), ("STANDARD", "SPOT")])
+def test_roaming_provisioning_model_and_mismatch(model: str, existing_model: str | None) -> None:
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+            return _instance_list(model=existing_model) if existing_model else CommandResult(0, stdout="[]")
+        assert _command_zone(cmd) == "us-west1-a"
+        if cmd[:4] == ["gcloud", "compute", "instances", "delete"]:
+            assert existing_model == "SPOT"
+            return CommandResult(0)
+        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
+            assert f"--provisioning-model={model}" in cmd
+            assert ("--instance-termination-action=STOP" in cmd) == (model == "SPOT")
+            return CommandResult(0)
+        if cmd[:3] == ["gcloud", "compute", "ssh"]:
+            return CommandResult(0, stdout="ready" if input_text is None else '{"pid": 123}')
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    runner = FakeCommandRunner(handler)
+    provider = GcpVmProvider(
+        runner=runner,
+        enable_roaming=True,
+        zone="us-west1-a",
+        candidate_zones=["us-west1-a"],
+        provisioning_model=model,
+    )
+    provider.launch(_make_spec(extra={"skip_code_bundle": True}))
+    actions = [cmd[3] for cmd, _ in runner.calls if cmd[2] == "instances"]
+    assert actions == (["list", "delete", "create"] if existing_model else ["list", "create"])
+
+
+def test_roaming_exhausts_candidate_zones_and_reorders_create_hints() -> None:
+    candidates = ["us-west1-a", "us-west1-b", "us-east1-b"]
+
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+            return CommandResult(0, stdout="[]")
+        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
+            return CommandResult(
+                1,
+                stderr="L4 currently unavailable in the zone. zonesAvailable: [us-east1-b, us-west1-a]",
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    runner = FakeCommandRunner(handler)
+    provider = GcpVmProvider(
+        runner=runner, enable_roaming=True, zone=candidates[0], candidate_zones=candidates
+    )
+    with pytest.raises(GcpVmProviderError, match="3 zones tried") as exc:
+        provider.launch(_make_spec(extra={"skip_code_bundle": True}))
+    assert exc.value.failure_class == FailureClass.CAPACITY
+    assert exc.value.provider_signal == "capacity_gcp_vm"
+    assert [_command_zone(cmd) for cmd, _ in runner.calls[1:]] == [
+        "us-west1-a", "us-east1-b", "us-west1-b"
+    ]
+
+
+@pytest.mark.parametrize("marker", ["already exists", "failed to start", "broken", "partially"])
+@pytest.mark.parametrize("stockout", [True, False])
+def test_roaming_cleans_partial_create_and_stops_on_noncapacity_error(marker: str, stockout: bool) -> None:
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[3] == "list":
+            return CommandResult(0, stdout="[]")
+        if cmd[3] == "create":
+            return CommandResult(1, stdout=marker, stderr="stockout" if stockout else "quota exceeded")
+        if cmd[3] == "delete":
+            return CommandResult(0)
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    runner = FakeCommandRunner(handler)
+    provider = GcpVmProvider(
+        runner=runner, enable_roaming=True, candidate_zones=["us-west1-a", "us-east1-b"]
+    )
+    with pytest.raises(GcpVmProviderError) as exc:
+        provider.launch(_make_spec(extra={"skip_code_bundle": True}))
+    expected = FailureClass.CAPACITY if stockout else FailureClass.QUOTA_EXHAUSTED
+    assert exc.value.failure_class == expected
+    assert [cmd[3] for cmd, _ in runner.calls] == ["list"] + ["create", "delete"] * (2 if stockout else 1)
+    for create, delete in zip(runner.calls[1::2], runner.calls[2::2]):
+        assert _command_zone(create[0]) == _command_zone(delete[0])
+
+
+@pytest.mark.parametrize("operation", ["reap_orphans", "reconcile_usage"])
+@pytest.mark.parametrize("discovery", ["running", "absent", "unknown"])
+def test_roaming_maintenance_discovers_active_zone(operation: str, discovery: str) -> None:
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[3] == "list":
+            if discovery == "absent":
+                return CommandResult(0, stdout="[]")
+            if discovery == "unknown":
+                return CommandResult(1, stderr="503 unavailable")
+            return _instance_list()
+        assert _command_zone(cmd) == ("us-west1-a" if discovery == "running" else "us-central1-b")
+        if cmd[3] == "describe":
+            assert discovery == "unknown"
+            return CommandResult(0, stdout="RUNNING")
+        if cmd[3] == "stop":
+            assert operation == "reap_orphans"
+            return CommandResult(0)
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    runner = FakeCommandRunner(handler)
+    provider = GcpVmProvider(
+        runner=runner, enable_roaming=True, zone="us-central1-b", project="my-gcp-project", enable_billing_api=False
+    )
+    result = getattr(provider, operation)()
+    expected_zone = "us-west1-a" if discovery == "running" else "us-central1-b"
+    assert provider.zone == expected_zone
+    assert result == (
+        [f"my-gcp-project/{expected_zone}/gpupie-l4"]
+        if operation == "reap_orphans" and discovery != "absent"
+        else []
+    )
+
+
+def test_roaming_reap_preserves_active_and_pending_output_runs() -> None:
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+            return _instance_list()
+        if cmd[:3] == ["gcloud", "compute", "ssh"]:
+            if input_text is not None:
+                return CommandResult(0, stdout='{"pid": 123}')
+            if ".exit_code" in cmd[-1]:
+                return CommandResult(0, stdout='{"exit_code": 0}')
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    provider = GcpVmProvider(runner=FakeCommandRunner(handler), enable_roaming=True)
+    handle = provider.launch(_make_spec(extra={"skip_code_bundle": True}))
+    assert provider.reap_orphans() == []
+    assert provider.poll(handle).state == AttemptState.SUCCEEDED
+    assert provider.reap_orphans() == []
+
+
+@pytest.mark.parametrize("start_error", ["was not found", "not found", "404"])
+def test_roaming_unknown_discovery_and_missing_start_creates_elsewhere(start_error: str) -> None:
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[:4] == ["gcloud", "compute", "instances", "list"]:
+            return CommandResult(1, stderr="503 unavailable")
+        if cmd[:4] == ["gcloud", "compute", "instances", "start"]:
+            assert _command_zone(cmd) == "us-central1-b"
+            return CommandResult(1, stderr=start_error)
+        if cmd[:4] == ["gcloud", "compute", "instances", "create"]:
+            assert _command_zone(cmd) == "us-east1-b"
+            return CommandResult(0)
+        if cmd[:3] == ["gcloud", "compute", "ssh"]:
+            assert _command_zone(cmd) == "us-east1-b"
+            return CommandResult(0, stdout="ready" if input_text is None else '{"pid": 123}')
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    provider = GcpVmProvider(
+        runner=FakeCommandRunner(handler), enable_roaming=True, zone="us-central1-b",
+        candidate_zones=["us-central1-b", "us-east1-b"],
+    )
+    assert provider.launch(_make_spec(extra={"skip_code_bundle": True})).extra["zone"] == "us-east1-b"
+
+
+@pytest.mark.parametrize("action", ["list", "start", "create"])
+def test_roaming_auth_errors_do_not_try_other_zones(action: str) -> None:
+    def handler(cmd: list[str], input_text: str | None) -> CommandResult:
+        if cmd[3] == action:
+            return CommandResult(1, stderr="403 permission denied")
+        if cmd[3] == "list":
+            return _instance_list(status="TERMINATED") if action == "start" else CommandResult(0, stdout="[]")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    runner = FakeCommandRunner(handler)
+    provider = GcpVmProvider(runner=runner, enable_roaming=True)
+    with pytest.raises(AuthError):
+        provider.launch(_make_spec(extra={"skip_code_bundle": True}))
+    assert [cmd[3] for cmd, _ in runner.calls] == (["list"] if action == "list" else ["list", action])
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ('zonesAvailable: ["us-east1-b", "us-west1-a", "us-east1-b"]', ["us-east1-b", "us-west1-a"]),
+        ("zonesAvailable:\n  - us-east1-b\n  - 'us-west1-a'\nother: us-east4-a", ["us-east1-b", "us-west1-a"]),
+        ("'zonesAvailable': us-east1-b, us-west1-a\nzone: us-east4-a", ["us-east1-b", "us-west1-a"]),
+        ("Consider trying your request in the (us-east1-b or us-west1-a) zones.", ["us-east1-b", "us-west1-a"]),
+        ('"zonesAvailable": ["US-EAST1-B", "europe-west1-a", "us-west1-a-extra"]', ["us-east1-b"]),
+        ("stockout in us-west1-a; unrelated zone us-east1-b", []),
+    ],
+)
+def test_parse_roaming_zone_hints(text: str, expected: list[str]) -> None:
+    assert parse_zones_available(text) == expected
+    assert parse_zones_available(text, allowed_zones=["us-east1-b"]) == [z for z in expected if z == "us-east1-b"]
+
+
+@pytest.mark.parametrize("marker", [
+    "STOCKOUT", "ZONE_RESOURCE_POOL_EXHAUSTED", "RESOURCE_POOL_EXHAUSTED",
+    "does not have enough resources", "currently unavailable in the",
+])
+def test_roaming_stockout_markers(marker: str) -> None:
+    assert is_stockout_error(marker)
+    assert not is_stockout_error("quota exceeded")
+
+
+@pytest.mark.parametrize("raw", ["STANDARD", "standard", "ONDEMAND", "on_demand", "on-demand", " STANDARD "])
+def test_roaming_provisioning_model_aliases(raw: str) -> None:
+    assert _resolve_provisioning_model(raw) == "STANDARD"
+
+
+def test_roaming_configuration_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("ROAMING", "CANDIDATE_ZONES", "BASE_SNAPSHOT", "PROVISIONING_MODEL"):
+        monkeypatch.delenv(f"GPUPIE_GCP_{key}", raising=False)
+    runner = FakeCommandRunner(lambda cmd, text: CommandResult(0))
+    provider = GcpVmProvider()
+    assert provider.enable_roaming is True
+    assert GcpVmProvider(runner=runner).enable_roaming is False
+    assert provider.candidate_zones == GCP_VM_US_L4_ZONES
+    assert provider.base_snapshot == "gpupie-l4-base-snap"
+    assert provider.provisioning_model == "STANDARD"
+    assert _parse_candidate_zones([]) == GCP_VM_US_L4_ZONES
+    assert _parse_candidate_zones(" us-east1-b,us-west1-a,us-east1-b, ") == ("us-east1-b", "us-west1-a")
+
+    monkeypatch.setenv("GPUPIE_GCP_ROAMING", "1")
+    monkeypatch.setenv("GPUPIE_GCP_CANDIDATE_ZONES", " us-east1-b,us-west1-a,us-east1-b,, ")
+    monkeypatch.setenv("GPUPIE_GCP_BASE_SNAPSHOT", " custom-snapshot ")
+    monkeypatch.setenv("GPUPIE_GCP_PROVISIONING_MODEL", " spot ")
+    provider = GcpVmProvider(runner=runner)
+    assert provider.enable_roaming is True
+    assert provider.candidate_zones == ("us-east1-b", "us-west1-a")
+    assert provider.base_snapshot == "custom-snapshot"
+    assert provider.provisioning_model == "SPOT"
+    assert _resolve_provisioning_model(" ") == "SPOT"
+
+    provider = GcpVmProvider(
+        runner=runner, enable_roaming=False, candidate_zones=[" us-west4-a ", "us-west4-a"],
+        base_snapshot="explicit-snapshot", provisioning_model="ON_DEMAND",
+        machine_type="g2-standard-8", accelerator_spec="type=nvidia-l4,count=2",
+        boot_disk_type="pd-ssd", boot_disk_size="200GB",
+    )
+    assert provider.enable_roaming is False
+    assert provider.candidate_zones == ("us-west4-a",)
+    assert provider.base_snapshot == "explicit-snapshot"
+    assert provider.provisioning_model == "STANDARD"
+    assert set(provider._build_create_cmd("us-west4-a")) >= {
+        "--machine-type=g2-standard-8", "--accelerator=type=nvidia-l4,count=2",
+        "--boot-disk-type=pd-ssd", "--boot-disk-size=200GB", "--source-snapshot=explicit-snapshot",
+    }
+    monkeypatch.setenv("GPUPIE_GCP_ROAMING", "false")
+    assert GcpVmProvider().enable_roaming is False
+    assert GcpVmProvider(runner=runner, enable_roaming=True).enable_roaming is True
+    monkeypatch.setenv("GPUPIE_GCP_ROAMING", " ")
+    assert GcpVmProvider().enable_roaming is True
+    assert GcpVmProvider(runner=runner).enable_roaming is False
+    monkeypatch.setenv("GPUPIE_GCP_ROAMING", "unrecognized")
+    assert GcpVmProvider(runner=runner).enable_roaming is True
+    monkeypatch.setenv("GPUPIE_GCP_PROVISIONING_MODEL", "invalid")
+    with pytest.raises(ValueError, match="Invalid.*provisioning model"):
+        GcpVmProvider()
+    with pytest.raises(ValueError, match="Invalid.*provisioning model"):
+        GcpVmProvider(provisioning_model="preemptible")
 
