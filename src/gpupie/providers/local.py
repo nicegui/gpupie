@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from gpupie.providers._shared.quoting import evaluate_provider_quote
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -20,13 +21,11 @@ from gpupie.models import (
     QuotaState,
     Quote,
     Reject,
-    RejectReason,
     SkuSpec,
     StoreURI,
     UsageEvent,
     utc_now,
 )
-from gpupie.router import gpu_matches
 from gpupie.telemetry import TelemetrySampler
 
 DEFAULT_RUNS_ROOT = Path.home() / ".local" / "share" / "gpupie" / "runs"
@@ -207,78 +206,13 @@ class LocalProvider:
             supports_checkpoint=True,
         )
 
-    def _evaluate_local_sku(self, sku: SkuSpec, spec: JobSpec) -> Quote | Reject:
-        if not gpu_matches(spec.resources.gpu, sku.gpu):
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested gpu={spec.resources.gpu}, sku has {sku.gpu}",
-            )
-        if sku.gpus < spec.resources.gpus:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested {spec.resources.gpus} GPUs, sku has {sku.gpus}",
-            )
-        if spec.resources.min_vram_gb > sku.vram_gb:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.VRAM,
-                detail=f"local vram {sku.vram_gb}GB < {spec.resources.min_vram_gb}GB",
-            )
-        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.INSUFFICIENT_CPU,
-                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
-            )
-        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.INSUFFICIENT_MEM,
-                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
-            )
-
-        est_minutes = spec.est_minutes if spec.est_minutes is not None else spec.max_minutes
-        return Quote(
-            provider=self.name,
-            sku=sku.sku,
-            pool=sku.pool,
-            est_cost_units=0.0,
-            shadow_cost_usd=0.0,
-            est_cash_usd=0.0,
-            est_start_sec=0,
-            est_run_sec=max(1, est_minutes * 60),
-            score=0.0001 * max(1, est_minutes * 60),
-            vram_gb=sku.vram_gb,
-            reasons=["local execution"],
-        )
+    pool_reason = "local execution"
+    untracked_reason = "local execution"
+    include_est_total_reason = False
 
     def quote(self, spec: JobSpec, state: QuotaState) -> Quote | Reject:
-        skus = self._build_skus()
-        prefer_mps = spec.resources.gpu == "mps" or spec.resources.min_vram_gb > 0
-        ordered = sorted(skus, key=lambda s: (0 if (prefer_mps and s.sku == "local-mps") or (not prefer_mps and s.sku == "local-cpu") else 1))
-
-        first_reject: Reject | None = None
-        for sku in ordered:
-            outcome = self._evaluate_local_sku(sku, spec)
-            if isinstance(outcome, Quote):
-                return outcome
-            if first_reject is None:
-                first_reject = outcome
-
-        assert first_reject is not None
-        return first_reject
+        preferred = "local-mps" if spec.resources.gpu == "mps" or spec.resources.min_vram_gb > 0 else "local-cpu"
+        return evaluate_provider_quote(self, spec, state, sort_key=lambda quote: (quote.sku != preferred, quote.score, quote.sku))
 
     def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
         attempt = int(spec.extra.get("_attempt", 1))

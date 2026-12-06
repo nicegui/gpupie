@@ -1,21 +1,18 @@
 from __future__ import annotations
 
 import base64
-import fnmatch
-import io
 import json
 import os
 import re
 import shlex
-import tarfile
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from gpupie.bundle import pack_workspace_bundle
-from gpupie.ledger import PROVIDER_COOLDOWN_SKU
+from gpupie.providers._shared.quoting import evaluate_provider_quote
+from gpupie.providers._shared.staging import safe_extract_tar_gz, StagingSpec
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -27,17 +24,14 @@ from gpupie.models import (
     QuotaState,
     Quote,
     Reject,
-    RejectReason,
     SkuSpec,
     StoreURI,
     UsageEvent,
     utc_now,
 )
 from gpupie.providers.gcp_vm import CommandResult, CommandRunner, SubprocessCommandRunner
-from gpupie.router import compute_shadow_rate, gpu_matches
 from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
 
-_URGENCY_ALPHA = {"batch": 0.0001, "interactive": 0.001}
 _AUTH_MARKERS = (
     "permission denied",
     "publickey",
@@ -315,71 +309,13 @@ class SshHostProvider:
         )
 
     def quote(self, spec: JobSpec, state: QuotaState, now: datetime | None = None) -> Quote | Reject:
-        ts = now or utc_now()
+        return evaluate_provider_quote(self, spec, state, now=now)
 
-        def reject(reason: RejectReason, detail: str) -> Reject:
-            return Reject(provider=self.name, sku=self.sku_name, pool=self.pool_name, reason=reason, detail=detail)
+    untracked_reason = "untracked free ssh pool (lambda=0)"
+    include_est_total_reason = False
 
-        if self.name in state.circuit_broken:
-            return reject(RejectReason.COOLDOWN, "provider circuit-broken after auth failure")
-        for sku in (PROVIDER_COOLDOWN_SKU, self.sku_name):
-            cooldown = state.cooldowns.get((self.name, sku))
-            if cooldown is not None and cooldown.until > ts:
-                return reject(RejectReason.COOLDOWN, f"cooldown until {cooldown.until.isoformat()}")
-        slot = state.slots.get(self.name)
-        active, limit = (slot.active, slot.limit) if slot is not None else (0, self.max_slots)
-        if limit <= 0 or active >= limit:
-            return reject(RejectReason.NO_SLOT, f"slots full ({active}/{limit})")
-        if not gpu_matches(spec.resources.gpu, self.gpu):
-            return reject(RejectReason.UNSUPPORTED, f"requested gpu={spec.resources.gpu}, sku has {self.gpu}")
-        if self.gpus < spec.resources.gpus:
-            return reject(RejectReason.UNSUPPORTED, f"requested {spec.resources.gpus} GPUs, sku has {self.gpus}")
-        if self.vram_gb < spec.resources.min_vram_gb:
-            return reject(RejectReason.VRAM, f"sku vram {self.vram_gb}GB < {spec.resources.min_vram_gb}GB")
-        if self.cpu_cores > 0 and self.cpu_cores < spec.resources.cpu:
-            return reject(RejectReason.INSUFFICIENT_CPU, f"sku cpu_cores {self.cpu_cores} < {spec.resources.cpu}")
-        if self.mem_gb > 0 and self.mem_gb < spec.resources.mem_gb:
-            return reject(RejectReason.INSUFFICIENT_MEM, f"sku mem_gb {self.mem_gb}GB < {spec.resources.mem_gb}GB")
-        runtime_cap = self.max_runtime_minutes * (1.0 if spec.checkpointable else 0.8)
-        if spec.max_minutes > runtime_cap:
-            return reject(RejectReason.RUNTIME_LIMIT, f"max_minutes {spec.max_minutes} > cap {runtime_cap}")
-        est_minutes = spec.est_minutes if spec.est_minutes is not None else spec.max_minutes
-        est_run_sec = max(1, int(est_minutes * 60 / max(self.speed_factor, 0.05)))
-        est_start_sec = max(0, self.setup_sec)
-        est_cost_units = round((est_start_sec + est_run_sec) / 3600 * self.units_per_hour, 6)
-        est_cash_usd = 0.0
-        pool = state.pools.get(self.pool_name)
-        if pool is not None:
-            if pool.exhausted_until is not None and pool.exhausted_until > ts:
-                return reject(RejectReason.POOL_EMPTY, f"pool exhausted until {pool.exhausted_until.isoformat()}")
-            if pool.unit != "none" and pool.remaining <= est_cost_units * 1.2:
-                return reject(RejectReason.POOL_EMPTY, f"remaining {pool.remaining} <= required {est_cost_units * 1.2}")
-            if pool.is_cash:
-                cash_rate = pool.cash_equiv_rate if pool.cash_equiv_rate > 0 else (1.0 if pool.unit == "usd" else 0.0)
-                est_cash_usd = round(est_cost_units * cash_rate, 6)
-                if est_cash_usd > spec.max_cash_usd:
-                    return reject(RejectReason.CASH_CAP, f"est_cash_usd {est_cash_usd} > max_cash_usd {spec.max_cash_usd}")
-            shadow_rate, rate_reason = compute_shadow_rate(pool, ts)
-            shadow_cost_usd = round(est_cost_units * shadow_rate, 6)
-        else:
-            if self.units_per_hour > 0:
-                return reject(RejectReason.POOL_EMPTY, "metered ssh pool is not configured")
-            shadow_cost_usd = 0.0
-            rate_reason = "untracked free ssh pool (lambda=0)"
-        return Quote(
-            provider=self.name,
-            sku=self.sku_name,
-            pool=self.pool_name,
-            est_cost_units=est_cost_units,
-            shadow_cost_usd=shadow_cost_usd,
-            est_cash_usd=est_cash_usd,
-            est_start_sec=est_start_sec,
-            est_run_sec=est_run_sec,
-            score=shadow_cost_usd + _URGENCY_ALPHA[spec.urgency] * (est_start_sec + est_run_sec),
-            vram_gb=self.vram_gb,
-            reasons=[rate_reason],
-            extra={"host": self.host, "port": self.port},
-        )
+    def quote_extra(self, sku: SkuSpec, spec: JobSpec) -> dict[str, Any]:
+        return {"host": self.host, "port": self.port}
 
     def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
         attempt = int(spec.extra.get("_attempt", 1))
@@ -387,36 +323,16 @@ class SshHostProvider:
         run_dir = f"{self.remote_runs_root}/{safe_job}/attempt-{attempt}"
         code_dir = f"{run_dir}/code"
         rclone_path = f"{run_dir}/.rclone.conf"
-        code_bundle_b64 = ""
-        code_path = Path(spec.code.uri).expanduser()
-        if not (spec.extra.get("skip_code_bundle") or spec.code.extra.get("skip_code_bundle")) and code_path.is_dir():
-            bundle = pack_workspace_bundle(
-                code_path,
-                extra_packages=spec.code.extra.get("extra_packages"),
-                include_paths=spec.code.extra.get("include_paths"),
-                extra_exclude_dirs=spec.code.extra.get("exclude_dirs"),
-                exclude_globs=spec.code.extra.get("exclude_globs"),
-            )
-            code_bundle_b64 = base64.b64encode(bundle).decode("ascii")
-        env = spec.extra.get("env")
-        env_vars = {str(key): str(value) for key, value in env.items()} if isinstance(env, Mapping) else {}
-        if any(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) is None for key in env_vars):
-            raise ValueError("Invalid environment variable name")
-        env_vars.update({
-            "MAGPIE_IN": f"{run_dir}/in",
-            "MAGPIE_OUT": f"{run_dir}/outputs",
-            "MAGPIE_CKPT": f"{run_dir}/ckpt",
-            "MAGPIE_JOB_ID": spec.job_id,
-            "MAGPIE_ATTEMPT": str(attempt),
-            "MAGPIE_DEADLINE": str(int(utc_now().timestamp()) + spec.max_minutes * 60),
-        })
-        rclone_bytes = b""
-        if self.rclone_config_path:
-            rclone_candidate = Path(self.rclone_config_path).expanduser()
-            if rclone_candidate.is_file():
-                rclone_bytes = rclone_candidate.read_bytes()
-        if rclone_bytes:
-            env_vars["RCLONE_CONFIG"] = rclone_path
+        staging = StagingSpec.from_job_spec(
+            spec, in_dir=f"{run_dir}/in", out_dir=f"{run_dir}/outputs",
+            ckpt_dir=f"{run_dir}/ckpt", code_dir=code_dir,
+            attempt=attempt, deadline=int(utc_now().timestamp()) + spec.max_minutes * 60,
+            provider_rclone_config_path=self.rclone_config_path,
+            rclone_remote_path=rclone_path, validate_names=True,
+        )
+        code_bundle_b64 = staging.code_bundle_b64
+        rclone_bytes = staging.rclone_bytes or b""
+        env_vars = staging.env_vars
         exports = [f"export {key}={shlex.quote(value)}" for key, value in sorted(env_vars.items())]
         if self.remote_path_prefix:
             exports.append(f'export PATH={shlex.quote(self.remote_path_prefix)}:"${{PATH:-}}"')
@@ -554,29 +470,7 @@ class SshHostProvider:
         dest_dir = Path(dest).expanduser().resolve()
         dest_dir.mkdir(parents=True, exist_ok=True)
         pull_globs = h.extra.get("pull_globs") or []
-        written: set[str] = set()
-        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
-            for member in archive.getmembers():
-                rel = PurePosixPath(member.name.replace("\\", "/"))
-                if member.issym() or member.islnk() or not member.isfile():
-                    continue
-                if rel.is_absolute() or ".." in rel.parts or not rel.parts:
-                    continue
-                target = (dest_dir / rel).resolve()
-                if not target.is_relative_to(dest_dir):
-                    continue
-                name = rel.as_posix()
-                if pull_globs and not any(
-                    fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel.name, pattern)
-                    for pattern in pull_globs
-                ):
-                    continue
-                source = archive.extractfile(member)
-                if source is not None:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(source.read())
-                    written.add(name)
-        return sorted(written)
+        return safe_extract_tar_gz(raw, dest_dir, pull_globs=pull_globs)
 
     def cancel(self, h: Handle) -> None:
         run_dir = self._resolve_run_dir(h)

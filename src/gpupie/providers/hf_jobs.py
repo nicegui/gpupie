@@ -4,16 +4,16 @@ import base64
 import json
 import os
 import re
-import subprocess
 import threading
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
-from gpupie.bundle import pack_workspace_bundle
+from gpupie.providers._shared.quoting import evaluate_provider_quote, gpu_matches
+from gpupie.providers._shared.command import CommandResult, CommandRunner, SubprocessCommandRunner
+from gpupie.providers._shared.staging import safe_rel_output_path as _safe_rel_output_path, StagingSpec
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -24,13 +24,11 @@ from gpupie.models import (
     QuotaState,
     Quote,
     Reject,
-    RejectReason,
     SkuSpec,
     StoreURI,
     UsageEvent,
     utc_now,
 )
-from gpupie.router import compute_shadow_rate, gpu_matches
 
 HF_JOBS_POOL_NAME = "hf-cash"
 HF_JOBS_MAX_RUNTIME_MINUTES = 1440
@@ -307,10 +305,6 @@ HF_JOBS_DEFAULT_RATES_USD_PER_HOUR: dict[str, float] = {
     item["sku"]: float(item["units_per_hour"]) for item in HF_JOBS_SKU_DEFINITIONS
 }
 
-_URGENCY_ALPHA = {
-    "batch": 0.0001,
-    "interactive": 0.001,
-}
 
 _PENDING_STAGES = frozenset({"QUEUED", "PENDING", "INITIALIZING", "STARTING", "SCHEDULED", "CREATING"})
 _RUNNING_STAGES = frozenset({"RUNNING", "IN_PROGRESS", "EXECUTING"})
@@ -339,56 +333,6 @@ class HFJobsAuthError(HFJobsProviderError):
         provider_signal: str = "auth_missing_credentials",
     ) -> None:
         super().__init__(message, provider_signal=provider_signal)
-
-
-@dataclass(frozen=True)
-class CommandResult:
-    returncode: int
-    stdout: str = ""
-    stderr: str = ""
-
-
-@runtime_checkable
-class CommandRunner(Protocol):
-    def run(
-        self,
-        args: list[str],
-        *,
-        env: dict[str, str] | None = None,
-        timeout_sec: float | None = None,
-    ) -> CommandResult: ...
-
-
-class SubprocessCommandRunner:
-    def run(
-        self,
-        args: list[str],
-        *,
-        env: dict[str, str] | None = None,
-        timeout_sec: float | None = None,
-    ) -> CommandResult:
-        merged_env = dict(os.environ)
-        if env:
-            merged_env.update(env)
-        try:
-            proc = subprocess.run(
-                args,
-                env=merged_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-            return CommandResult(
-                returncode=proc.returncode,
-                stdout=proc.stdout or "",
-                stderr=proc.stderr or "",
-            )
-        except FileNotFoundError as exc:
-            return CommandResult(returncode=127, stdout="", stderr=f"CLI not found: {exc}")
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            return CommandResult(returncode=124, stdout=stdout, stderr=stderr or "hf cli command timed out")
 
 
 def compute_hf_timeout_minutes(max_minutes: int) -> int:
@@ -617,28 +561,6 @@ def _hf_gpu_matches(requested_gpu: str | None, sku_gpu: str | None) -> bool:
     return False
 
 
-def _read_rclone_conf(rclone_config_path: str | Path | None) -> bytes | None:
-    if not rclone_config_path:
-        return None
-    candidate = Path(rclone_config_path).expanduser()
-    if not candidate.is_file():
-        return None
-    try:
-        data = candidate.read_bytes()
-    except OSError:
-        return None
-    return data if data else None
-
-
-def _safe_rel_output_path(raw: str) -> str | None:
-    cleaned = str(raw).strip().replace("\\", "/")
-    if not cleaned or cleaned.startswith("/"):
-        return None
-    parts = Path(cleaned).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        return None
-    return Path(*parts).as_posix()
-
 
 def _extract_inline_outputs_from_logs(log_text: str) -> dict[str, bytes]:
     if not log_text:
@@ -723,7 +645,7 @@ class HFJobsProvider:
         self.cli_bin = cli_bin
         self.rclone_bin = rclone_bin
         self.rclone_config_path = rclone_config_path
-        self.runner: CommandRunner = runner if runner is not None else SubprocessCommandRunner()
+        self.runner: CommandRunner = runner if runner is not None else SubprocessCommandRunner(timeout_label="hf cli")
         self._lock = threading.Lock()
         self._runs: dict[str, _TrackedRun] = {}
         self._pending_usage: list[UsageEvent] = []
@@ -758,41 +680,15 @@ class HFJobsProvider:
         )
 
     def quote(self, spec: JobSpec, state: QuotaState, now: datetime | None = None) -> Quote | Reject:
-        ts = now or utc_now()
-        if self.name in state.circuit_broken:
-            return Reject(
-                provider=self.name,
-                pool=self.pool_name,
-                reason=RejectReason.COOLDOWN,
-                detail="provider circuit-broken after auth failure",
-            )
+        return evaluate_provider_quote(self, spec, state, now=now)
 
-        caps = self.capabilities()
-        slot = state.slots.get(self.name)
-        active_slots = slot.active if slot is not None else 0
-        slot_limit = slot.limit if slot is not None else caps.max_slots
-        if slot_limit <= 0 or active_slots >= slot_limit:
-            return Reject(
-                provider=self.name,
-                pool=self.pool_name,
-                reason=RejectReason.NO_SLOT,
-                detail=f"slots full ({active_slots}/{slot_limit})",
-            )
+    matches_gpu = staticmethod(_hf_gpu_matches)
 
-        quotes: list[Quote] = []
-        rejects: list[Reject] = []
-        for sku in caps.skus:
-            outcome = self._evaluate_sku(sku, spec, state, ts)
-            if isinstance(outcome, Quote):
-                quotes.append(outcome)
-            else:
-                rejects.append(outcome)
+    def quote_extra(self, sku: SkuSpec, spec: JobSpec) -> dict[str, Any]:
+        return {"flavor": HF_JOBS_SKU_FLAVORS[sku.sku], "hourly_rate_usd": sku.units_per_hour}
 
-        if quotes:
-            quotes.sort(key=lambda q: (q.score, q.shadow_cost_usd, q.vram_gb, q.sku))
-            return quotes[0]
-
-        return self._pick_best_reject(rejects)
+    def quote_reasons(self, sku: SkuSpec, spec: JobSpec) -> list[str]:
+        return [f"rate=${sku.units_per_hour:.2f}/h", f"flavor={HF_JOBS_SKU_FLAVORS[sku.sku]}"]
 
     def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
         token = self._require_token()
@@ -802,85 +698,21 @@ class HFJobsProvider:
         timeout_minutes = compute_hf_timeout_minutes(spec.max_minutes)
         deadline_ts = int(time.time() + timeout_minutes * 60)
 
-        env_vars: dict[str, str] = {}
-        extra_env = spec.extra.get("env")
-        if isinstance(extra_env, dict):
-            for key, value in extra_env.items():
-                env_vars[str(key)] = str(value)
-        env_vars.update(
-            {
-                "MAGPIE_IN": str(spec.extra.get("magpie_in") or HF_JOBS_REMOTE_IN_DIR),
-                "MAGPIE_OUT": str(spec.extra.get("magpie_out") or HF_JOBS_REMOTE_OUT_DIR),
-                "MAGPIE_CKPT": str(spec.extra.get("magpie_ckpt") or HF_JOBS_REMOTE_CKPT_DIR),
-                "MAGPIE_JOB_ID": spec.job_id,
-                "MAGPIE_ATTEMPT": str(attempt),
-                "MAGPIE_DEADLINE": str(deadline_ts),
-            }
+        staging = StagingSpec.from_job_spec(
+            spec, in_dir=HF_JOBS_REMOTE_IN_DIR, out_dir=HF_JOBS_REMOTE_OUT_DIR,
+            ckpt_dir=HF_JOBS_REMOTE_CKPT_DIR, code_dir=HF_JOBS_REMOTE_CODE_DIR,
+            attempt=attempt, deadline=deadline_ts, provider_rclone_config_path=self.rclone_config_path,
         )
-
-        skip_code_bundle = bool(
-            spec.extra.get("skip_code_bundle") or spec.code.extra.get("skip_code_bundle")
-        )
-        code_staged = False
-        code_uri = (spec.code.uri or "").strip()
-        if not skip_code_bundle and code_uri:
-            code_path = Path(code_uri).expanduser()
-            if code_path.is_dir():
-                raw_extra_packages = spec.code.extra.get("extra_packages")
-                extra_packages = (
-                    raw_extra_packages if isinstance(raw_extra_packages, Mapping) else None
-                )
-                raw_include_paths = spec.code.extra.get("include_paths")
-                include_paths = (
-                    list(raw_include_paths)
-                    if isinstance(raw_include_paths, (list, tuple))
-                    else None
-                )
-                raw_exclude_dirs = spec.code.extra.get("exclude_dirs")
-                extra_exclude_dirs = (
-                    list(raw_exclude_dirs)
-                    if isinstance(raw_exclude_dirs, (list, tuple))
-                    else None
-                )
-                raw_exclude_globs = spec.code.extra.get("exclude_globs")
-                exclude_globs = (
-                    list(raw_exclude_globs)
-                    if isinstance(raw_exclude_globs, (list, tuple))
-                    else None
-                )
-                bundle_bytes = pack_workspace_bundle(
-                    code_path,
-                    extra_packages=extra_packages,
-                    include_paths=include_paths,
-                    extra_exclude_dirs=extra_exclude_dirs,
-                    exclude_globs=exclude_globs,
-                )
-                env_vars["GPUPIE_CODE_BUNDLE_B64"] = base64.b64encode(bundle_bytes).decode("ascii")
-                env_vars["GPUPIE_CODE_DIR"] = str(
-                    spec.extra.get("magpie_code_dir") or HF_JOBS_REMOTE_CODE_DIR
-                )
-                code_staged = True
-
-        rclone_override = (
-            spec.extra.get("rclone_config_path")
-            or spec.extra.get("rclone_config")
-            or spec.extra.get("rclone_conf_path")
-        )
-        rclone_path = rclone_override if rclone_override is not None else self.rclone_config_path
-        rclone_bytes: bytes | None = None
-        raw_rclone_conf = spec.extra.get("rclone_conf")
-        if isinstance(raw_rclone_conf, bytes) and raw_rclone_conf:
-            rclone_bytes = raw_rclone_conf
-        elif isinstance(raw_rclone_conf, str) and raw_rclone_conf:
-            rclone_bytes = raw_rclone_conf.encode("utf-8")
-        else:
-            rclone_bytes = _read_rclone_conf(rclone_path)
-
-        rclone_staged = False
-        if rclone_bytes:
-            env_vars["GPUPIE_RCLONE_CONF_B64"] = base64.b64encode(rclone_bytes).decode("ascii")
+        env_vars = staging.env_vars
+        code_staged = staging.code_bundle is not None
+        if code_staged:
+            env_vars["GPUPIE_CODE_BUNDLE_B64"] = staging.code_bundle_b64
+            env_vars["GPUPIE_CODE_DIR"] = staging.code_dir
+        rclone_path = next((spec.extra[key] for key in ("rclone_config_path", "rclone_config", "rclone_conf_path") if spec.extra.get(key)), self.rclone_config_path)
+        rclone_staged = staging.rclone_bytes is not None
+        if rclone_staged:
+            env_vars["GPUPIE_RCLONE_CONF_B64"] = staging.rclone_conf_b64
             env_vars["GPUPIE_RCLONE_CONF_PATH"] = HF_JOBS_REMOTE_RCLONE_CONF
-            rclone_staged = True
 
         pull_globs = [str(g) for g in (spec.extra.get("pull_globs") or []) if str(g).strip()]
         if pull_globs:
@@ -1198,169 +1030,6 @@ class HFJobsProvider:
             raise HFJobsAuthError()
         return token
 
-    def _evaluate_sku(
-        self,
-        sku: SkuSpec,
-        spec: JobSpec,
-        state: QuotaState,
-        now: datetime,
-    ) -> Quote | Reject:
-        if not _hf_gpu_matches(spec.resources.gpu, sku.gpu):
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested gpu={spec.resources.gpu}, sku has {sku.gpu}",
-            )
-
-        if sku.gpus < spec.resources.gpus:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested {spec.resources.gpus} GPUs, sku has {sku.gpus}",
-            )
-
-        if sku.vram_gb < spec.resources.min_vram_gb:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.VRAM,
-                detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
-            )
-
-        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.INSUFFICIENT_CPU,
-                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
-            )
-
-        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.INSUFFICIENT_MEM,
-                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
-            )
-
-        if not spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes * 0.8:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.RUNTIME_LIMIT,
-                detail=f"max_minutes {spec.max_minutes} > 80% of cap {sku.max_runtime_minutes}",
-            )
-        if spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.RUNTIME_LIMIT,
-                detail=f"max_minutes {spec.max_minutes} > cap {sku.max_runtime_minutes}",
-            )
-
-        cooldown = state.cooldowns.get((self.name, sku.sku))
-        if cooldown is not None and cooldown.until > now:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.COOLDOWN,
-                detail=f"cooldown until {cooldown.until.isoformat()} ({cooldown.reason})",
-            )
-
-        est_minutes = spec.est_minutes if spec.est_minutes is not None else spec.max_minutes
-        est_run_sec = max(1, int((est_minutes * 60) / max(sku.speed_factor, 0.05)))
-        est_start_sec = max(0, sku.setup_sec)
-        est_cost_units = compute_hf_cost_usd(est_run_sec, sku.units_per_hour, overhead_sec=est_start_sec)
-
-        pool = state.pools.get(sku.pool)
-        reasons: list[str] = []
-        est_cash_usd = 0.0
-
-        if pool is not None:
-            if pool.exhausted_until is not None and pool.exhausted_until > now:
-                return Reject(
-                    provider=self.name,
-                    sku=sku.sku,
-                    pool=sku.pool,
-                    reason=RejectReason.POOL_EMPTY,
-                    detail=f"pool exhausted until {pool.exhausted_until.isoformat()}",
-                )
-
-            if pool.unit != "none":
-                required_with_margin = est_cost_units * 1.2
-                if required_with_margin > 0 and pool.remaining <= required_with_margin:
-                    return Reject(
-                        provider=self.name,
-                        sku=sku.sku,
-                        pool=sku.pool,
-                        reason=RejectReason.POOL_EMPTY,
-                        detail=f"remaining {pool.remaining:.3f} {pool.unit} <= required {required_with_margin:.3f}",
-                    )
-
-            if pool.is_cash:
-                cash_rate = pool.cash_equiv_rate if pool.cash_equiv_rate > 0 else (1.0 if pool.unit == "usd" else 0.0)
-                est_cash_usd = round(est_cost_units * cash_rate, 6)
-                if est_cash_usd > spec.max_cash_usd:
-                    return Reject(
-                        provider=self.name,
-                        sku=sku.sku,
-                        pool=sku.pool,
-                        reason=RejectReason.CASH_CAP,
-                        detail=f"est_cash_usd {est_cash_usd:.2f} > max_cash_usd {spec.max_cash_usd:.2f}",
-                    )
-
-            shadow_rate, rate_reason = compute_shadow_rate(pool, now)
-            if pool.is_cash and shadow_rate == 0.0 and pool.unit == "usd":
-                shadow_rate = 1.0
-            shadow_cost_usd = round(est_cost_units * shadow_rate, 6)
-            reasons.append(rate_reason)
-        else:
-            est_cash_usd = est_cost_units
-            if est_cash_usd > spec.max_cash_usd:
-                return Reject(
-                    provider=self.name,
-                    sku=sku.sku,
-                    pool=sku.pool,
-                    reason=RejectReason.CASH_CAP,
-                    detail=f"est_cash_usd {est_cash_usd:.2f} > max_cash_usd {spec.max_cash_usd:.2f}",
-                )
-            shadow_cost_usd = est_cash_usd
-            reasons.append("cash overflow default (lambda=1.0000)")
-
-        alpha = _URGENCY_ALPHA[spec.urgency]
-        score = shadow_cost_usd + alpha * (est_start_sec + est_run_sec)
-        reasons.append(f"rate=${sku.units_per_hour:.2f}/h")
-        reasons.append(f"flavor={HF_JOBS_SKU_FLAVORS[sku.sku]}")
-        reasons.append(f"est_total_sec={est_start_sec + est_run_sec}")
-
-        return Quote(
-            provider=self.name,
-            sku=sku.sku,
-            pool=sku.pool,
-            est_cost_units=est_cost_units,
-            shadow_cost_usd=shadow_cost_usd,
-            est_cash_usd=est_cash_usd,
-            est_start_sec=est_start_sec,
-            est_run_sec=est_run_sec,
-            score=score,
-            vram_gb=sku.vram_gb,
-            reasons=reasons,
-            extra={
-                "flavor": HF_JOBS_SKU_FLAVORS[sku.sku],
-                "hourly_rate_usd": sku.units_per_hour,
-            },
-        )
-
     def _select_sku_for_launch(self, spec: JobSpec) -> SkuSpec:
         caps = self.capabilities()
         requested_sku = spec.extra.get("_sku")
@@ -1390,18 +1059,3 @@ class HFJobsProvider:
             )
         matching.sort(key=lambda s: (s.units_per_hour, s.vram_gb, s.sku))
         return matching[0]
-
-    def _pick_best_reject(self, rejects: list[Reject]) -> Reject:
-        if not rejects:
-            return Reject(provider=self.name, pool=self.pool_name, reason=RejectReason.UNSUPPORTED)
-        priority = {
-            RejectReason.POOL_EMPTY: 0,
-            RejectReason.RUNTIME_LIMIT: 1,
-            RejectReason.CASH_CAP: 2,
-            RejectReason.COOLDOWN: 3,
-            RejectReason.VRAM: 4,
-            RejectReason.INSUFFICIENT_CPU: 5,
-            RejectReason.INSUFFICIENT_MEM: 6,
-            RejectReason.UNSUPPORTED: 7,
-        }
-        return min(rejects, key=lambda r: priority.get(r.reason, 99))

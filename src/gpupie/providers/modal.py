@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import io
 import json
 import math
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import threading
 import time
 import tomllib
@@ -20,6 +18,8 @@ from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
 
 from gpupie.bundle import WorkspaceBundleError, pack_workspace_bundle
+from gpupie.providers._shared.quoting import evaluate_provider_quote, gpu_matches
+from gpupie.providers._shared.staging import resolve_rclone_conf_bytes
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -30,13 +30,11 @@ from gpupie.models import (
     QuotaState,
     Quote,
     Reject,
-    RejectReason,
     SkuSpec,
     StoreURI,
     UsageEvent,
     utc_now,
 )
-from gpupie.router import compute_shadow_rate, gpu_matches
 from gpupie.telemetry import sanitize_telemetry
 
 MODAL_POOL_NAME = "modal-free"
@@ -247,10 +245,6 @@ EXCLUDE_FILE_SUFFIXES: frozenset[str] = frozenset(
     }
 )
 
-_URGENCY_ALPHA = {
-    "batch": 0.0001,
-    "interactive": 0.001,
-}
 
 _IMAGE_CACHE: dict[tuple[str, tuple[str, ...]], Any] = {}
 
@@ -612,22 +606,6 @@ def _collect_inline_inputs(spec: JobSpec, max_file_bytes: int = MODAL_MAX_INPUT_
                     collected[rel] = child.read_bytes()
     return collected
 
-
-def _read_rclone_conf(rclone_config_path: str | Path | None) -> bytes | None:
-    candidate_raw = (
-        rclone_config_path
-        if rclone_config_path is not None
-        else os.environ.get("RCLONE_CONFIG") or os.path.expanduser("~/.config/rclone/rclone.conf")
-    )
-    if not candidate_raw:
-        return None
-    candidate = Path(candidate_raw).expanduser()
-    try:
-        if candidate.is_file() and candidate.stat().st_size > 0:
-            return candidate.read_bytes()
-    except OSError:
-        return None
-    return None
 
 
 def modal_container_entry(
@@ -1276,41 +1254,12 @@ class ModalProvider:
         )
 
     def quote(self, spec: JobSpec, state: QuotaState, now: datetime | None = None) -> Quote | Reject:
-        ts = now or utc_now()
-        if self.name in state.circuit_broken:
-            return Reject(
-                provider=self.name,
-                pool=self.pool_name,
-                reason=RejectReason.COOLDOWN,
-                detail="provider circuit-broken after auth failure",
-            )
+        return evaluate_provider_quote(self, spec, state, now=now)
 
-        caps = self.capabilities()
-        slot = state.slots.get(self.name)
-        active_slots = slot.active if slot is not None else 0
-        slot_limit = slot.limit if slot is not None else caps.max_slots
-        if slot_limit <= 0 or active_slots >= slot_limit:
-            return Reject(
-                provider=self.name,
-                pool=self.pool_name,
-                reason=RejectReason.NO_SLOT,
-                detail=f"slots full ({active_slots}/{slot_limit})",
-            )
-
-        quotes: list[Quote] = []
-        rejects: list[Reject] = []
-        for sku in caps.skus:
-            outcome = self._evaluate_sku(sku, spec, state, ts)
-            if isinstance(outcome, Quote):
-                quotes.append(outcome)
-            else:
-                rejects.append(outcome)
-
-        if quotes:
-            quotes.sort(key=lambda q: (q.score, q.shadow_cost_usd, q.vram_gb, q.sku))
-            return quotes[0]
-
-        return self._pick_best_reject(rejects)
+    def sku_hourly_rate(self, sku: SkuSpec, spec: JobSpec) -> float:
+        cpu_cores = max(MODAL_DEFAULT_CPU_CORES, float(spec.resources.cpu))
+        mem_gb = max(MODAL_DEFAULT_MEMORY_MB / 1024.0, float(spec.resources.mem_gb))
+        return compute_pessimistic_rate_usd_per_hour(sku.sku, cpu_cores=cpu_cores, mem_gb=mem_gb, rate_overrides=self.rates_usd_per_hour)
 
     def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
         sku_spec = self._select_sku_for_launch(spec)
@@ -1368,12 +1317,6 @@ class ModalProvider:
             }
         )
 
-        rclone_override = (
-            spec.extra.get("rclone_config_path")
-            or spec.extra.get("rclone_config")
-            or spec.extra.get("rclone_conf_path")
-        )
-        rclone_path = rclone_override if rclone_override is not None else self.rclone_config_path
         pull_globs = tuple(str(g) for g in (spec.extra.get("pull_globs") or []) if str(g).strip())
 
         request = ModalLaunchRequest(
@@ -1390,7 +1333,7 @@ class ModalProvider:
             env=env_vars,
             inputs=inputs,
             packages=packages,
-            rclone_conf=_read_rclone_conf(rclone_path),
+            rclone_conf=resolve_rclone_conf_bytes(spec, self.rclone_config_path, allow_env_default=True),
             app_name=self.app_name,
             keep_warm=0,
             min_containers=0,
@@ -1575,161 +1518,6 @@ class ModalProvider:
                 events.append(billing_event)
         return events
 
-    def _evaluate_sku(
-        self,
-        sku: SkuSpec,
-        spec: JobSpec,
-        state: QuotaState,
-        now: datetime,
-    ) -> Quote | Reject:
-        if not gpu_matches(spec.resources.gpu, sku.gpu):
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested gpu={spec.resources.gpu}, sku has {sku.gpu}",
-            )
-
-        if sku.gpus < spec.resources.gpus:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested {spec.resources.gpus} GPUs, sku has {sku.gpus}",
-            )
-
-        if sku.vram_gb < spec.resources.min_vram_gb:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.VRAM,
-                detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
-            )
-
-        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.INSUFFICIENT_CPU,
-                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
-            )
-
-        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.INSUFFICIENT_MEM,
-                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
-            )
-
-        if not spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes * 0.8:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.RUNTIME_LIMIT,
-                detail=f"max_minutes {spec.max_minutes} > 80% of cap {sku.max_runtime_minutes}",
-            )
-        if spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.RUNTIME_LIMIT,
-                detail=f"max_minutes {spec.max_minutes} > cap {sku.max_runtime_minutes}",
-            )
-
-        cooldown = state.cooldowns.get((self.name, sku.sku))
-        if cooldown is not None and cooldown.until > now:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.COOLDOWN,
-                detail=f"cooldown until {cooldown.until.isoformat()} ({cooldown.reason})",
-            )
-
-        est_minutes = spec.est_minutes if spec.est_minutes is not None else spec.max_minutes
-        est_run_sec = max(1, int((est_minutes * 60) / max(sku.speed_factor, 0.05)))
-        est_start_sec = max(0, sku.setup_sec)
-        cpu_cores = max(MODAL_DEFAULT_CPU_CORES, float(spec.resources.cpu))
-        mem_gb = max(MODAL_DEFAULT_MEMORY_MB / 1024.0, float(spec.resources.mem_gb))
-        hourly_rate = compute_pessimistic_rate_usd_per_hour(
-            sku.sku,
-            cpu_cores=cpu_cores,
-            mem_gb=mem_gb,
-            rate_overrides=self.rates_usd_per_hour,
-        )
-        est_cost_units = compute_pessimistic_cost_usd(est_run_sec, hourly_rate, overhead_sec=est_start_sec)
-
-        pool = state.pools.get(sku.pool)
-        reasons: list[str] = []
-        est_cash_usd = 0.0
-
-        if pool is not None:
-            if pool.exhausted_until is not None and pool.exhausted_until > now:
-                return Reject(
-                    provider=self.name,
-                    sku=sku.sku,
-                    pool=sku.pool,
-                    reason=RejectReason.POOL_EMPTY,
-                    detail=f"pool exhausted until {pool.exhausted_until.isoformat()}",
-                )
-
-            if pool.unit != "none":
-                required_with_margin = est_cost_units * 1.2
-                if required_with_margin > 0 and pool.remaining <= required_with_margin:
-                    return Reject(
-                        provider=self.name,
-                        sku=sku.sku,
-                        pool=sku.pool,
-                        reason=RejectReason.POOL_EMPTY,
-                        detail=f"remaining {pool.remaining:.3f} {pool.unit} <= required {required_with_margin:.3f}",
-                    )
-
-            if pool.is_cash:
-                est_cash_usd = est_cost_units * pool.cash_equiv_rate
-                if est_cash_usd > spec.max_cash_usd:
-                    return Reject(
-                        provider=self.name,
-                        sku=sku.sku,
-                        pool=sku.pool,
-                        reason=RejectReason.CASH_CAP,
-                        detail=f"est_cash_usd {est_cash_usd:.2f} > max_cash_usd {spec.max_cash_usd:.2f}",
-                    )
-
-            shadow_rate, rate_reason = compute_shadow_rate(pool, now)
-            shadow_cost_usd = est_cost_units * shadow_rate
-            reasons.append(rate_reason)
-        else:
-            shadow_cost_usd = 0.0
-            reasons.append("untracked pool (shadow_cost=0)")
-
-        alpha = _URGENCY_ALPHA[spec.urgency]
-        score = shadow_cost_usd + alpha * (est_start_sec + est_run_sec)
-        reasons.append(f"pessimistic_rate=${hourly_rate:.4f}/h")
-        reasons.append(f"est_total_sec={est_start_sec + est_run_sec}")
-
-        return Quote(
-            provider=self.name,
-            sku=sku.sku,
-            pool=sku.pool,
-            est_cost_units=est_cost_units,
-            shadow_cost_usd=shadow_cost_usd,
-            est_cash_usd=est_cash_usd,
-            est_start_sec=est_start_sec,
-            est_run_sec=est_run_sec,
-            score=score,
-            vram_gb=sku.vram_gb,
-            reasons=reasons,
-            extra={"hourly_rate_usd": hourly_rate},
-        )
-
     def _select_sku_for_launch(self, spec: JobSpec) -> SkuSpec:
         caps = self.capabilities()
         requested_sku = spec.extra.get("_sku")
@@ -1765,18 +1553,3 @@ class ModalProvider:
         root_override = getattr(spec.code, "root", None) or spec.code.extra.get("root")
         raw = root_override or spec.code.uri or "."
         return Path(str(raw)).expanduser()
-
-    def _pick_best_reject(self, rejects: list[Reject]) -> Reject:
-        if not rejects:
-            return Reject(provider=self.name, pool=self.pool_name, reason=RejectReason.UNSUPPORTED)
-        priority = {
-            RejectReason.POOL_EMPTY: 0,
-            RejectReason.RUNTIME_LIMIT: 1,
-            RejectReason.CASH_CAP: 2,
-            RejectReason.COOLDOWN: 3,
-            RejectReason.VRAM: 4,
-            RejectReason.INSUFFICIENT_CPU: 5,
-            RejectReason.INSUFFICIENT_MEM: 6,
-            RejectReason.UNSUPPORTED: 7,
-        }
-        return min(rejects, key=lambda r: priority.get(r.reason, 99))
