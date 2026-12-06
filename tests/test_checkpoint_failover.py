@@ -330,7 +330,7 @@ def test_no_double_wrapping_and_checkpointable_flag_across_retries(tmp_path: Pat
                     pool="pool-a",
                     gpu="l4",
                     vram_gb=24,
-                    max_runtime_minutes=60,
+                    max_runtime_minutes=200,
                     units_per_hour=1.0,
                     setup_sec=5,
                 )
@@ -349,7 +349,7 @@ def test_no_double_wrapping_and_checkpointable_flag_across_retries(tmp_path: Pat
                     pool="pool-b",
                     gpu="l4",
                     vram_gb=24,
-                    max_runtime_minutes=60,
+                    max_runtime_minutes=200,
                     units_per_hour=1.0,
                     setup_sec=5,
                 )
