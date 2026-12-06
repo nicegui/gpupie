@@ -5,6 +5,7 @@ import math
 import os
 import re
 import shlex
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -207,6 +208,79 @@ def _prioritize_zones(queue: list[str], hints: Sequence[str]) -> list[str]:
 def _is_not_found_error(text: str) -> bool:
     lower = text.lower()
     return any(marker in lower for marker in ("was not found", "not found", "404"))
+
+
+def _is_ssh_host_key_error(detail: str) -> bool:
+    lower = detail.lower()
+    return (
+        any(marker in lower for marker in (
+            "existing host keys found in",
+            "remote host identification has changed",
+            "host key verification failed",
+        ))
+        or ("offending " in lower and "key in " in lower)
+        or ("host key for " in lower and "has changed" in lower)
+    )
+
+
+def _extract_known_hosts_hints(detail: str) -> tuple[list[Path], set[str], set[int]]:
+    paths: list[Path] = []
+    line_numbers: set[int] = set()
+    for match in re.finditer(
+        r"(?P<prefix>Existing host keys found in|Offending[^\r\n]*?key in|Add correct host key in)"
+        r"[ \t]+['\"]?(?P<path>[^\r\n]*?(?:google_compute_known_hosts|known_hosts))"
+        r"(?=:\d|[\s'\"]|\.(?:\s|$)|$)['\"]?(?::(?P<line>[1-9]\d*))?",
+        detail,
+        re.IGNORECASE,
+    ):
+        path = Path(os.path.expanduser(match.group("path").strip()))
+        if path.name not in {"google_compute_known_hosts", "known_hosts"}:
+            continue
+        if path not in paths:
+            paths.append(path)
+        if match.group("prefix").lower().startswith("offending") and match.group("line"):
+            line_numbers.add(int(match.group("line")))
+    hosts = set(re.findall(r"\bcompute\.\d+\b", detail))
+    hosts.update(re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", detail))
+    return paths, hosts, line_numbers
+
+
+def _prune_known_hosts_file(
+    path: Path,
+    *,
+    host_tokens: set[str],
+    line_numbers: set[int] | frozenset[int] = frozenset(),
+) -> int:
+    if not path.is_file():
+        return 0
+    lines = path.read_text().splitlines()
+    retained: list[str] = []
+    for number, line in enumerate(lines, start=1):
+        if number in line_numbers:
+            continue
+        fields = line.split()
+        if fields and not line.lstrip().startswith("#"):
+            hosts = {
+                host[1:].split("]", 1)[0] if host.startswith("[") else host
+                for host in fields[0].split(",")
+            }
+            if hosts & host_tokens:
+                continue
+        retained.append(line)
+    removed = len(lines) - len(retained)
+    if not removed:
+        return 0
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write("\n".join(retained) + ("\n" if retained else ""))
+        temporary_path.chmod(0o600)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return removed
 
 
 def _resolve_provisioning_model(raw: str | None) -> str:
@@ -489,6 +563,7 @@ class GcpVmProvider:
         billing_fetcher: Callable[[], dict[str, Any] | None] | None = None,
         enable_billing_api: bool | None = None,
         rclone_config_path: str | Path | None = None,
+        known_hosts_path: str | Path | None = None,
         remote_runs_root: str = GCP_VM_REMOTE_RUNS_ROOT,
         runner: CommandRunner | Callable[..., CommandResult] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -571,6 +646,7 @@ class GcpVmProvider:
         else:
             self.enable_billing_api = bool(enable_billing_api)
         self.rclone_config_path = rclone_config_path
+        self.known_hosts_path: Path | None = Path(known_hosts_path) if known_hosts_path is not None else None
         self.remote_runs_root = remote_runs_root.rstrip("/") or GCP_VM_REMOTE_RUNS_ROOT
         self.runner: CommandRunner | Callable[..., CommandResult] = (
             runner if runner is not None else SubprocessCommandRunner(timeout_label="gcloud")
@@ -1002,13 +1078,81 @@ class GcpVmProvider:
         cmd.extend(
             [
                 "--quiet",
+                "--strict-host-key-checking=no",
                 "--ssh-flag=-o StrictHostKeyChecking=no",
                 "--ssh-flag=-o UserKnownHostsFile=/dev/null",
                 "--command",
                 remote_command,
             ]
         )
-        return self._run_cmd(cmd, input_text=input_text, timeout_sec=timeout_sec)
+        res = self._run_cmd(cmd, input_text=input_text, timeout_sec=timeout_sec)
+        if res.returncode != 0:
+            detail = f"{res.stderr}\n{res.stdout}"
+            if _is_ssh_host_key_error(detail):
+                pruned = self._clear_stale_known_hosts(detail, zone=zone)
+                if pruned > 0:
+                    return self._run_cmd(cmd, input_text=input_text, timeout_sec=timeout_sec)
+        return res
+
+    def _resolve_instance_host_targets(self, zone: str | None = None) -> set[str]:
+        hosts = {self.instance}
+        res = self._run_cmd(
+            [
+                self.gcloud_bin, "compute", "instances", "describe", self.instance,
+                "--project", self.project, "--zone", self.zone if zone is None else zone,
+                "--format=json",
+            ],
+            timeout_sec=30.0,
+        )
+        if res.returncode != 0:
+            return hosts
+        try:
+            item = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return hosts
+        if not isinstance(item, dict):
+            return hosts
+        instance_id = item.get("id")
+        if isinstance(instance_id, (str, int)) and instance_id:
+            hosts.add(f"compute.{instance_id}")
+        interfaces = item.get("networkInterfaces")
+        if not isinstance(interfaces, list):
+            return hosts
+        for interface in interfaces:
+            if not isinstance(interface, dict):
+                continue
+            network_ip = interface.get("networkIP")
+            if isinstance(network_ip, str) and network_ip:
+                hosts.add(network_ip)
+            access_configs = interface.get("accessConfigs")
+            if not isinstance(access_configs, list):
+                continue
+            for config in access_configs:
+                if isinstance(config, dict):
+                    nat_ip = config.get("natIP")
+                    if isinstance(nat_ip, str) and nat_ip:
+                        hosts.add(nat_ip)
+        return hosts
+
+    def _clear_stale_known_hosts(self, detail: str, *, zone: str | None = None) -> int:
+        hint_paths, hint_hosts, line_numbers = _extract_known_hosts_hints(detail)
+        host_tokens = hint_hosts | self._resolve_instance_host_targets(zone=zone)
+        default_path = (
+            self.known_hosts_path
+            if self.known_hosts_path is not None
+            else Path(os.path.expanduser("~/.ssh/google_compute_known_hosts"))
+        )
+        targets = {default_path.resolve()}
+        cited_paths = {path.resolve() for path in hint_paths}
+        targets.update(path for path in cited_paths if path.exists())
+        return sum(
+            _prune_known_hosts_file(
+                path,
+                host_tokens=host_tokens,
+                line_numbers=line_numbers if path in cited_paths or len(targets) == 1 else frozenset(),
+            )
+            for path in targets
+        )
 
     def _describe_vm_status(self, zone: str | None = None) -> str:
         res = self._run_cmd(
