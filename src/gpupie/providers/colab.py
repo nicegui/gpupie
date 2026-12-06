@@ -1,26 +1,24 @@
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
-import re
-import shlex
 import socket
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from gpupie.bundle import pack_workspace_bundle
+from gpupie.providers._shared.kernel_runtime import (
+    KernelPaths, cancel_kernel_process, fetch_kernel_outputs, launch_kernel_process,
+    poll_kernel_process, read_kernel_logs, safe_job_id, stage_kernel_workspace, stage_rclone_conf,
+)
 from gpupie.providers._shared.quoting import evaluate_provider_quote, gpu_matches
-from gpupie.providers._shared.staging import resolve_rclone_conf_bytes
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -38,7 +36,6 @@ from gpupie.models import (
     UsageEvent,
     utc_now,
 )
-from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -329,27 +326,6 @@ def _parse_iso_timestamp(value: Any) -> datetime | None:
     except ValueError:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-
-
-def _pack_code_tarball(
-    code_path: Path,
-    dest_tar: Path,
-    *,
-    extra_packages: Mapping[str, str | Path] | None = None,
-    include_paths: Sequence[str] | None = None,
-    extra_exclude_dirs: Sequence[str] | None = None,
-) -> None:
-    raw = pack_workspace_bundle(
-        code_path,
-        max_file_bytes=MAX_UPLOAD_FILE_BYTES,
-        exclude_dirs=EXCLUDE_DIR_NAMES,
-        exclude_suffixes=EXCLUDE_FILE_SUFFIXES,
-        extra_packages=extra_packages,
-        include_paths=include_paths,
-        extra_exclude_dirs=extra_exclude_dirs,
-        strict_max_size=False,
-    )
-    dest_tar.write_bytes(raw)
 
 
 class ColabTokenManager:
@@ -761,120 +737,45 @@ class ColabProvider:
             runtime_name = str(runtime_obj["name"])
 
         self._active_runtimes.add(runtime_name)
-        safe_job_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", spec.job_id)
-        remote_root = f"/tmp/gpupie_{safe_job_id}"
-        code_dir = f"{remote_root}/code"
-        in_dir = f"{remote_root}/in"
-        out_dir = f"{remote_root}/out"
-        ckpt_dir = f"{remote_root}/ckpt"
-        pid_path = f"{remote_root}/attempt_{attempt}.pid"
-        log_path = f"{remote_root}/attempt_{attempt}.log"
-        rc_path = f"{remote_root}/attempt_{attempt}.rc"
-        telemetry_path = f"{remote_root}/.gpupie_telemetry.json"
+        remote_root = f"/tmp/gpupie_{safe_job_id(spec.job_id)}"
+        paths = KernelPaths(
+            remote_root=remote_root, code_dir=f"{remote_root}/code",
+            in_dir=f"{remote_root}/in", out_dir=f"{remote_root}/out",
+            ckpt_dir=f"{remote_root}/ckpt", pid_path=f"{remote_root}/attempt_{attempt}.pid",
+            log_path=f"{remote_root}/attempt_{attempt}.log",
+            rc_path=f"{remote_root}/attempt_{attempt}.rc",
+            telemetry_path=f"{remote_root}/.gpupie_telemetry.json",
+        )
 
-        raw_extra_packages = spec.code.extra.get("extra_packages")
-        extra_packages = raw_extra_packages if isinstance(raw_extra_packages, Mapping) else None
-        raw_include_paths = spec.code.extra.get("include_paths")
-        include_paths = list(raw_include_paths) if isinstance(raw_include_paths, (list, tuple)) else None
-        raw_exclude_dirs = spec.code.extra.get("exclude_dirs")
-        extra_exclude_dirs = list(raw_exclude_dirs) if isinstance(raw_exclude_dirs, (list, tuple)) else None
+        def exec_code(code: str, timeout: float) -> str:
+            nonlocal session_name
+            if session_name:
+                res = self.client.execute_code(code, session=session_name, timeout_sec=timeout)
+            else:
+                res = self.client.execute_code(code, runtime=runtime_name, timeout_sec=timeout)
+                session_name = str(res.get("session") or "") or None
+                if not session_name:
+                    raise ColabTransientError("Colab execute_code did not return a reusable session name")
+            return str(res.get("stdout") or "")
 
         try:
-            session_name = self._prepare_remote_workspace(
-                runtime_name=runtime_name,
-                session_name=session_name,
-                remote_root=remote_root,
-                code_dir=code_dir,
-                in_dir=in_dir,
-                out_dir=out_dir,
-                ckpt_dir=ckpt_dir,
-                code_uri=spec.code.uri,
-                extra_packages=extra_packages,
-                include_paths=include_paths,
-                extra_exclude_dirs=extra_exclude_dirs,
+            stage_kernel_workspace(
+                exec_code, spec, paths, upload_raw_chunk_bytes=self.upload_raw_chunk_bytes,
+                max_file_bytes=MAX_UPLOAD_FILE_BYTES, exclude_dirs=EXCLUDE_DIR_NAMES,
+                exclude_suffixes=EXCLUDE_FILE_SUFFIXES,
             )
-
-            rclone_bytes = resolve_rclone_conf_bytes(spec, self.rclone_config_path)
-            rclone_remote_path: str | None = None
-            if rclone_bytes:
-                rclone_remote_path = f"{remote_root}/.rclone.conf"
-                rclone_b64 = base64.b64encode(rclone_bytes).decode("ascii")
-                stage_rclone_code = (
-                    "import base64, os\n"
-                    f"p = {rclone_remote_path!r}\n"
-                    "fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-                    "with os.fdopen(fd, 'wb') as fh:\n"
-                    f"    fh.write(base64.b64decode({rclone_b64!r}))\n"
-                    "os.chmod(p, 0o600)\n"
-                )
-                self.client.execute_code(stage_rclone_code, session=session_name)
-
-            deadline_ts = int(time.time() + spec.max_minutes * 60)
-            env_vars = {
-                "MAGPIE_IN": in_dir,
-                "MAGPIE_OUT": out_dir,
-                "MAGPIE_CKPT": ckpt_dir,
-                "MAGPIE_JOB_ID": spec.job_id,
-                "MAGPIE_ATTEMPT": str(attempt),
-                "MAGPIE_DEADLINE": str(deadline_ts),
-            }
-            if rclone_remote_path:
-                env_vars["RCLONE_CONFIG"] = rclone_remote_path
-            shell_cmd = " ".join(shlex.quote(part) for part in spec.entry)
-            if rclone_remote_path:
-                py_wrap = (
-                    "import os, subprocess, sys\n"
-                    "rc = 1\n"
-                    "try:\n"
-                    f"    rc = subprocess.call({list(spec.entry)!r})\n"
-                    "finally:\n"
-                    "    try:\n"
-                    f"        os.remove({rclone_remote_path!r})\n"
-                    "    except FileNotFoundError:\n"
-                    "        pass\n"
-                    "sys.exit(rc)\n"
-                )
-                wrapped_cmd = build_colab_telemetry_wrapper(
-                    f"python3 -c {shlex.quote(py_wrap)}",
-                    telemetry_path=telemetry_path,
-                    log_path=log_path,
-                    rc_path=rc_path,
-                    cleanup_path=rclone_remote_path,
-                )
-            else:
-                wrapped_cmd = build_colab_telemetry_wrapper(
-                    shell_cmd,
-                    telemetry_path=telemetry_path,
-                    log_path=log_path,
-                    rc_path=rc_path,
-                )
-            launch_code = (
-                "import os, subprocess\n"
-                f"env = os.environ.copy()\n"
-                f"env.update({env_vars!r})\n"
-                "prev_pp = env.get('PYTHONPATH', '')\n"
-                f"env['PYTHONPATH'] = f'{code_dir}:{{prev_pp}}' if prev_pp else {code_dir!r}\n"
-                f"for p in ({rc_path!r}, {pid_path!r}, {telemetry_path!r}):\n"
-                "    if os.path.exists(p):\n"
-                "        os.remove(p)\n"
-                f"proc = subprocess.Popen(['bash', '-lc', {wrapped_cmd!r}], cwd={code_dir!r}, env=env, start_new_session=True)\n"
-                f"with open({pid_path!r}, 'w', encoding='utf-8') as fh:\n"
-                "    fh.write(str(proc.pid))\n"
-                "print(proc.pid)\n"
+            rclone_remote_path = stage_rclone_conf(
+                exec_code, spec, remote_root, rclone_config_path=self.rclone_config_path,
             )
-            launch_res = self.client.execute_code(launch_code, session=session_name)
+            launched_pid = launch_kernel_process(
+                exec_code, spec, paths, attempt=attempt, rclone_remote_path=rclone_remote_path,
+            )
         except Exception:
             self._active_runtimes.discard(runtime_name)
             if reused_lease:
                 self.release_lease(runtime_name)
             self._delete_runtime_best_effort(runtime_name)
             raise
-        stdout = str(launch_res.get("stdout") or "").strip()
-        launched_pid: int | None = None
-        if stdout:
-            last_tok = stdout.splitlines()[-1].strip()
-            if last_tok.isdigit():
-                launched_pid = int(last_tok)
 
         pull_globs = [str(g) for g in (spec.extra.get("pull_globs") or []) if str(g).strip()]
         return Handle(
@@ -890,14 +791,14 @@ class ColabProvider:
                 "runtime_name": runtime_name,
                 "session_name": session_name,
                 "pid": launched_pid,
-                "pid_path": pid_path,
-                "log_path": log_path,
-                "rc_path": rc_path,
-                "telemetry_path": telemetry_path,
-                "code_dir": code_dir,
-                "in_dir": in_dir,
-                "out_dir": out_dir,
-                "ckpt_dir": ckpt_dir,
+                "pid_path": paths.pid_path,
+                "log_path": paths.log_path,
+                "rc_path": paths.rc_path,
+                "telemetry_path": paths.telemetry_path,
+                "code_dir": paths.code_dir,
+                "in_dir": paths.in_dir,
+                "out_dir": paths.out_dir,
+                "ckpt_dir": paths.ckpt_dir,
                 "rclone_path": rclone_remote_path,
                 "pull_globs": pull_globs,
                 "reused_lease": reused_lease,
@@ -909,232 +810,35 @@ class ColabProvider:
         )
 
     def poll(self, h: Handle) -> AttemptStatus:
-        elapsed = max(0.0, (utc_now() - h.started_at).total_seconds())
-        session_name = str(h.extra.get("session_name") or "")
         runtime_name = str(h.extra.get("runtime_name") or h.remote_id)
-        rc_path = str(h.extra.get("rc_path") or "")
-        pid_path = str(h.extra.get("pid_path") or "")
-        telemetry_path = str(h.extra.get("telemetry_path") or "")
-        pid = h.extra.get("pid")
-
-        poll_code = (
-            "import json, os\n"
-            f"rc_path = {rc_path!r}\n"
-            f"pid_path = {pid_path!r}\n"
-            f"telemetry_path = {telemetry_path!r}\n"
-            f"pid = {pid!r}\n"
-            "done = os.path.exists(rc_path)\n"
-            "rc = None\n"
-            "if done:\n"
-            "    raw_rc = open(rc_path, 'r', encoding='utf-8').read().strip()\n"
-            "    rc = int(raw_rc) if raw_rc.lstrip('-').isdigit() else 1\n"
-            "if pid is None and os.path.exists(pid_path):\n"
-            "    raw_pid = open(pid_path, 'r', encoding='utf-8').read().strip()\n"
-            "    pid = int(raw_pid) if raw_pid.isdigit() else None\n"
-            "alive = False\n"
-            "if not done and pid is not None:\n"
-            "    try:\n"
-            "        os.kill(int(pid), 0)\n"
-            "        alive = True\n"
-            "    except ProcessLookupError:\n"
-            "        alive = False\n"
-            "    except PermissionError:\n"
-            "        alive = True\n"
-            "telemetry = None\n"
-            "if done and telemetry_path and os.path.exists(telemetry_path):\n"
-            "    try:\n"
-            "        telemetry = json.loads(open(telemetry_path, 'r', encoding='utf-8').read())\n"
-            "    except Exception:\n"
-            "        telemetry = None\n"
-            "print(json.dumps({'done': done, 'rc': rc, 'alive': alive, 'telemetry': telemetry}))\n"
+        status = poll_kernel_process(
+            lambda code, timeout: str(self._execute_on_handle(h, code, timeout_sec=timeout).get("stdout") or ""),
+            h, empty_message="empty poll response from colab runtime",
+            on_exec_error=self._classify_poll_exception,
         )
-        try:
-            res = self._execute_on_handle(h, poll_code, timeout_sec=30)
-        except Exception as exc:
+        if status.state != AttemptState.RUNNING:
             self._active_runtimes.discard(runtime_name)
-            return self._classify_poll_exception(exc, elapsed)
-
-        stdout = str(res.get("stdout") or "").strip()
-        if not stdout:
-            self._active_runtimes.discard(runtime_name)
-            return AttemptStatus(
-                state=AttemptState.FAILED,
-                exit_code=None,
-                provider_signal="transient",
-                elapsed_sec=elapsed,
-                message="empty poll response from colab runtime",
-            )
-        try:
-            payload = json.loads(stdout.splitlines()[-1])
-        except json.JSONDecodeError:
-            self._active_runtimes.discard(runtime_name)
-            return AttemptStatus(
-                state=AttemptState.FAILED,
-                exit_code=None,
-                provider_signal="transient",
-                elapsed_sec=elapsed,
-                message=f"malformed poll response: {stdout[:200]}",
-            )
-
-        if payload.get("done"):
-            self._active_runtimes.discard(runtime_name)
-            rc = int(payload.get("rc", 1))
-            telemetry = parse_colab_telemetry(payload.get("telemetry"))
-            if rc == 0:
-                return AttemptStatus(
-                    state=AttemptState.SUCCEEDED,
-                    exit_code=0,
-                    elapsed_sec=elapsed,
-                    telemetry=telemetry,
-                )
-            return AttemptStatus(
-                state=AttemptState.FAILED,
-                exit_code=rc,
-                elapsed_sec=elapsed,
-                telemetry=telemetry,
-            )
-
-        if payload.get("alive"):
-            return AttemptStatus(state=AttemptState.RUNNING, elapsed_sec=elapsed)
-
-        self._active_runtimes.discard(runtime_name)
-        return AttemptStatus(
-            state=AttemptState.FAILED,
-            exit_code=-1,
-            provider_signal="runtime_recycled",
-            elapsed_sec=elapsed,
-            message="remote process exited without writing rc file",
-        )
+        return status
 
     def logs(self, h: Handle, tail: int = 200) -> str:
-        log_path = str(h.extra.get("log_path") or "")
-        session_name = str(h.extra.get("session_name") or "")
-        runtime_name = str(h.extra.get("runtime_name") or h.remote_id)
-        if not log_path:
-            return ""
-        read_code = (
-            "import json, os\n"
-            f"log_path = {log_path!r}\n"
-            f"tail = {int(tail)!r}\n"
-            "text = ''\n"
-            "if os.path.exists(log_path):\n"
-            "    lines = open(log_path, 'r', encoding='utf-8', errors='replace').read().splitlines()\n"
-            "    text = '\\n'.join(lines[-tail:]) if tail > 0 else '\\n'.join(lines)\n"
-            "print(json.dumps({'log': text}))\n"
+        return read_kernel_logs(
+            lambda code, timeout: str(self._execute_on_handle(h, code, timeout_sec=timeout).get("stdout") or ""),
+            h, tail=tail,
         )
-        try:
-            res = self._execute_on_handle(h, read_code, timeout_sec=30)
-        except Exception:
-            return ""
-        stdout = str(res.get("stdout") or "").strip()
-        if not stdout:
-            return ""
-        try:
-            payload = json.loads(stdout.splitlines()[-1])
-        except json.JSONDecodeError:
-            return stdout
-        return str(payload.get("log") or "")
 
     def fetch_outputs(self, h: Handle, dest: StoreURI) -> list[str]:
-        out_dir = str(h.extra.get("out_dir") or "")
-        code_dir = str(h.extra.get("code_dir") or "")
-        pull_globs = [str(g) for g in (h.extra.get("pull_globs") or []) if str(g).strip()]
-        if not out_dir and not (code_dir and pull_globs):
-            return []
-        pull_code = (
-            "import base64, glob, json, os\n"
-            f"root = {out_dir!r}\n"
-            f"code_dir = {code_dir!r}\n"
-            f"pull_globs = {pull_globs!r}\n"
-            "files = {}\n"
-            "if root and os.path.isdir(root):\n"
-            "    for dirpath, _, filenames in os.walk(root):\n"
-            "        for fname in sorted(filenames):\n"
-            "            full = os.path.join(dirpath, fname)\n"
-            f"            if os.path.isfile(full) and not os.path.islink(full) and os.path.getsize(full) <= {MAX_PULL_FILE_BYTES}:\n"
-            "                rel = os.path.relpath(full, root).replace(os.sep, '/')\n"
-            "                with open(full, 'rb') as fh:\n"
-            "                    files[rel] = base64.b64encode(fh.read()).decode('ascii')\n"
-            "if code_dir and pull_globs and os.path.isdir(code_dir):\n"
-            "    code_real = os.path.realpath(code_dir)\n"
-            "    for pat in pull_globs:\n"
-            "        clean = str(pat).strip().lstrip('/')\n"
-            "        if not clean:\n"
-            "            continue\n"
-            "        for full in sorted(glob.glob(os.path.join(code_dir, clean), recursive=True)):\n"
-            "            if not os.path.isfile(full) or os.path.islink(full):\n"
-            "                continue\n"
-            "            real = os.path.realpath(full)\n"
-            "            if not (real == code_real or real.startswith(code_real + os.sep)):\n"
-            "                continue\n"
-            f"            if os.path.getsize(full) > {MAX_PULL_FILE_BYTES}:\n"
-            "                continue\n"
-            "            rel = os.path.relpath(real, code_real).replace(os.sep, '/')\n"
-            "            if rel not in files:\n"
-            "                with open(full, 'rb') as fh:\n"
-            "                    files[rel] = base64.b64encode(fh.read()).decode('ascii')\n"
-            "print(json.dumps(files))\n"
+        return fetch_kernel_outputs(
+            lambda code, timeout: str(self._execute_on_handle(h, code, timeout_sec=timeout).get("stdout") or ""),
+            h, dest, max_pull_file_bytes=MAX_PULL_FILE_BYTES, include_code_globs=True,
         )
-        res = self._execute_on_handle(h, pull_code, timeout_sec=60)
-        stdout = str(res.get("stdout") or "").strip()
-        if not stdout:
-            return []
-        payload = json.loads(stdout.splitlines()[-1])
-        if not isinstance(payload, dict):
-            return []
-
-        dest_dir = Path(dest).expanduser()
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_resolved = dest_dir.resolve()
-        written: list[str] = []
-        for rel_path in sorted(payload.keys()):
-            target = (dest_dir / rel_path).resolve()
-            try:
-                target.relative_to(dest_resolved)
-            except ValueError:
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(base64.b64decode(payload[rel_path]))
-            written.append(rel_path)
-        return written
 
     def cancel(self, h: Handle) -> None:
-        session_name = str(h.extra.get("session_name") or "")
         runtime_name = str(h.extra.get("runtime_name") or h.remote_id)
-        pid = h.extra.get("pid")
-        pid_path = str(h.extra.get("pid_path") or "")
-        rclone_path = str(h.extra.get("rclone_path") or "")
-        kill_code = (
-            "import os, signal\n"
-            f"pid = {pid!r}\n"
-            f"pid_path = {pid_path!r}\n"
-            f"rclone_path = {rclone_path!r}\n"
-            "if pid is None and pid_path and os.path.exists(pid_path):\n"
-            "    raw = open(pid_path, 'r', encoding='utf-8').read().strip()\n"
-            "    pid = int(raw) if raw.isdigit() else None\n"
-            "if pid is not None:\n"
-            "    try:\n"
-            "        os.killpg(int(pid), signal.SIGTERM)\n"
-            "    except ProcessLookupError:\n"
-            "        pass\n"
-            "    except PermissionError:\n"
-            "        try:\n"
-            "            os.kill(int(pid), signal.SIGTERM)\n"
-            "        except ProcessLookupError:\n"
-            "            pass\n"
-            "if rclone_path:\n"
-            "    try:\n"
-            "        os.remove(rclone_path)\n"
-            "    except FileNotFoundError:\n"
-            "        pass\n"
-        )
         try:
-            if session_name:
-                self.client.execute_code(kill_code, session=session_name, timeout_sec=30)
-            else:
-                self.client.execute_code(kill_code, runtime=runtime_name, timeout_sec=30)
-        except Exception as exc:
-            logger.debug("best-effort cancel execute_code(%s) failed: %s", runtime_name, exc)
+            cancel_kernel_process(
+                lambda code, timeout: str(self._execute_on_handle(h, code, timeout_sec=timeout).get("stdout") or ""),
+                h,
+            )
         finally:
             self._active_runtimes.discard(runtime_name)
             self._delete_runtime_best_effort(runtime_name)
@@ -1331,76 +1035,6 @@ class ColabProvider:
                     h.extra["session_name"] = new_session
                 return res
             raise
-
-    def _prepare_remote_workspace(
-        self,
-        *,
-        runtime_name: str,
-        session_name: str | None,
-        remote_root: str,
-        code_dir: str,
-        in_dir: str,
-        out_dir: str,
-        ckpt_dir: str,
-        code_uri: str,
-        extra_packages: Mapping[str, str | Path] | None = None,
-        include_paths: Sequence[str] | None = None,
-        extra_exclude_dirs: Sequence[str] | None = None,
-    ) -> str:
-        local_code = Path(code_uri).expanduser()
-        raw_tar_bytes = b""
-        if local_code.exists():
-            with tempfile.NamedTemporaryFile(prefix="gpupie_colab_", suffix=".tar.gz", delete=False) as fh:
-                tar_path = Path(fh.name)
-            try:
-                _pack_code_tarball(
-                    local_code,
-                    tar_path,
-                    extra_packages=extra_packages,
-                    include_paths=include_paths,
-                    extra_exclude_dirs=extra_exclude_dirs,
-                )
-                raw_tar_bytes = tar_path.read_bytes()
-            finally:
-                tar_path.unlink(missing_ok=True)
-
-        remote_tar = f"{remote_root}/code.tar.gz"
-        init_code = (
-            "import os, shutil\n"
-            f"os.makedirs({remote_root!r}, exist_ok=True)\n"
-            f"shutil.rmtree({code_dir!r}, ignore_errors=True)\n"
-            f"for d in ({code_dir!r}, {in_dir!r}, {out_dir!r}, {ckpt_dir!r}):\n"
-            "    os.makedirs(d, exist_ok=True)\n"
-            f"open({remote_tar!r}, 'wb').close()\n"
-        )
-        if session_name:
-            self.client.execute_code(init_code, session=session_name)
-        else:
-            init_res = self.client.execute_code(init_code, runtime=runtime_name)
-            session_name = str(init_res.get("session") or "")
-            if not session_name:
-                raise ColabTransientError("Colab execute_code did not return a reusable session name")
-
-        if raw_tar_bytes:
-            chunk_step = max(3, (self.upload_raw_chunk_bytes // 3) * 3)
-            for offset in range(0, len(raw_tar_bytes), chunk_step):
-                chunk_b64 = base64.b64encode(raw_tar_bytes[offset : offset + chunk_step]).decode("ascii")
-                chunk_code = (
-                    "import base64\n"
-                    f"with open({remote_tar!r}, 'ab') as fh:\n"
-                    f"    fh.write(base64.b64decode({chunk_b64!r}))\n"
-                )
-                self.client.execute_code(chunk_code, session=session_name)
-
-            extract_code = (
-                "import os, tarfile\n"
-                f"with tarfile.open({remote_tar!r}, 'r:gz') as tf:\n"
-                f"    tf.extractall({code_dir!r})\n"
-                f"if os.path.exists({remote_tar!r}):\n"
-                f"    os.remove({remote_tar!r})\n"
-            )
-            self.client.execute_code(extract_code, session=session_name)
-        return session_name
 
     def _list_active_runtime_names(self) -> list[str]:
         try:

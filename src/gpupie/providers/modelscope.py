@@ -1,21 +1,20 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
-import shlex
 import signal
 import subprocess
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from gpupie.bundle import pack_workspace_bundle
 from gpupie.providers._shared.quoting import evaluate_provider_quote
-from gpupie.providers._shared.staging import resolve_rclone_conf_bytes
+from gpupie.providers._shared.kernel_runtime import (
+    KernelPaths, cancel_kernel_process, fetch_kernel_outputs, launch_kernel_process,
+    poll_kernel_process, read_kernel_logs, safe_job_id, stage_kernel_workspace, stage_rclone_conf,
+)
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -32,7 +31,6 @@ from gpupie.models import (
     UsageEvent,
     utc_now,
 )
-from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
 
 MODELSCOPE_DEFAULT_POOL_NAME = "modelscope-free"
 MODELSCOPE_NOTEBOOK_URL = "https://modelscope.cn/my/mynotebook"
@@ -623,97 +621,22 @@ class ModelScopeProvider:
                 f"ModelScope {accel} notebook is {notebook.status or 'Stopped'}; start it at {MODELSCOPE_NOTEBOOK_URL}",
             )
 
-        safe_job_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", spec.job_id)
-        remote_root = f"{self.remote_runs_root}/{safe_job_id}/attempt-{attempt}"
-        code_dir = f"{remote_root}/code"
-        in_dir = f"{remote_root}/in"
-        out_dir = f"{remote_root}/out"
-        ckpt_dir = f"{remote_root}/ckpt"
-        pid_path = f"{remote_root}/.pid"
-        log_path = f"{remote_root}/run.log"
-        rc_path = f"{remote_root}/.exit_code"
-        telemetry_path = f"{remote_root}/.gpupie_telemetry.json"
-
-        self._stage_workspace(
-            notebook=notebook,
-            spec=spec,
-            remote_root=remote_root,
-            code_dir=code_dir,
-            in_dir=in_dir,
-            out_dir=out_dir,
-            ckpt_dir=ckpt_dir,
+        remote_root = f"{self.remote_runs_root}/{safe_job_id(spec.job_id)}/attempt-{attempt}"
+        paths = KernelPaths(
+            remote_root=remote_root, code_dir=f"{remote_root}/code",
+            in_dir=f"{remote_root}/in", out_dir=f"{remote_root}/out",
+            ckpt_dir=f"{remote_root}/ckpt", pid_path=f"{remote_root}/.pid",
+            log_path=f"{remote_root}/run.log", rc_path=f"{remote_root}/.exit_code",
+            telemetry_path=f"{remote_root}/.gpupie_telemetry.json",
         )
-
-        rclone_remote_path = self._stage_rclone(notebook=notebook, spec=spec, remote_root=remote_root)
-
-        deadline_ts = int(time.time() + max(1, int(spec.max_minutes)) * 60)
-        env_vars: dict[str, str] = {}
-        extra_env = spec.extra.get("env")
-        if isinstance(extra_env, Mapping):
-            for key, value in extra_env.items():
-                env_vars[str(key)] = str(value)
-        env_vars.update(
-            {
-                "MAGPIE_IN": str(spec.extra.get("magpie_in") or in_dir),
-                "MAGPIE_OUT": str(spec.extra.get("magpie_out") or out_dir),
-                "MAGPIE_CKPT": str(spec.extra.get("magpie_ckpt") or ckpt_dir),
-                "MAGPIE_JOB_ID": spec.job_id,
-                "MAGPIE_ATTEMPT": str(attempt),
-                "MAGPIE_DEADLINE": str(deadline_ts),
-            }
+        exec_code = lambda code, timeout: self._exec_checked(notebook, code, timeout_sec=timeout)
+        stage_kernel_workspace(exec_code, spec, paths, upload_raw_chunk_bytes=self.upload_raw_chunk_bytes)
+        rclone_remote_path = stage_rclone_conf(
+            exec_code, spec, remote_root, rclone_config_path=self.rclone_config_path,
         )
-        if rclone_remote_path:
-            env_vars["RCLONE_CONFIG"] = rclone_remote_path
-
-        shell_cmd = " ".join(shlex.quote(part) for part in spec.entry)
-        if rclone_remote_path:
-            py_wrap = (
-                "import os, subprocess, sys\n"
-                "rc = 1\n"
-                "try:\n"
-                f"    rc = subprocess.call({list(spec.entry)!r})\n"
-                "finally:\n"
-                "    try:\n"
-                f"        os.remove({rclone_remote_path!r})\n"
-                "    except FileNotFoundError:\n"
-                "        pass\n"
-                "sys.exit(rc)\n"
-            )
-            wrapped_cmd = build_colab_telemetry_wrapper(
-                f"python3 -c {shlex.quote(py_wrap)}",
-                telemetry_path=telemetry_path,
-                log_path=log_path,
-                rc_path=rc_path,
-                cleanup_path=rclone_remote_path,
-            )
-        else:
-            wrapped_cmd = build_colab_telemetry_wrapper(
-                shell_cmd,
-                telemetry_path=telemetry_path,
-                log_path=log_path,
-                rc_path=rc_path,
-            )
-
-        launch_code = (
-            "import os, subprocess\n"
-            "env = os.environ.copy()\n"
-            f"env.update({env_vars!r})\n"
-            "prev_pp = env.get('PYTHONPATH', '')\n"
-            f"env['PYTHONPATH'] = f'{code_dir}:{{prev_pp}}' if prev_pp else {code_dir!r}\n"
-            f"for p in ({rc_path!r}, {pid_path!r}, {telemetry_path!r}):\n"
-            "    if os.path.exists(p):\n"
-            "        os.remove(p)\n"
-            f"proc = subprocess.Popen(['bash', '-lc', {wrapped_cmd!r}], cwd={code_dir!r}, env=env, start_new_session=True)\n"
-            f"with open({pid_path!r}, 'w', encoding='utf-8') as fh:\n"
-            "    fh.write(str(proc.pid))\n"
-            "print(proc.pid)\n"
+        launched_pid = launch_kernel_process(
+            exec_code, spec, paths, attempt=attempt, rclone_remote_path=rclone_remote_path,
         )
-        stdout = self._exec_checked(notebook, launch_code, timeout_sec=60.0)
-        launched_pid: int | None = None
-        if stdout.strip():
-            last_tok = stdout.strip().splitlines()[-1].strip()
-            if last_tok.isdigit():
-                launched_pid = int(last_tok)
 
         pull_globs = [str(g) for g in (spec.extra.get("pull_globs") or []) if str(g).strip()]
         return Handle(
@@ -730,14 +653,14 @@ class ModelScopeProvider:
                 "jupyter_url": notebook.jupyter_url,
                 "accelerator_type": notebook.accelerator_type,
                 "pid": launched_pid,
-                "pid_path": pid_path,
-                "log_path": log_path,
-                "rc_path": rc_path,
-                "telemetry_path": telemetry_path,
-                "code_dir": code_dir,
-                "in_dir": in_dir,
-                "out_dir": out_dir,
-                "ckpt_dir": ckpt_dir,
+                "pid_path": paths.pid_path,
+                "log_path": paths.log_path,
+                "rc_path": paths.rc_path,
+                "telemetry_path": paths.telemetry_path,
+                "code_dir": paths.code_dir,
+                "in_dir": paths.in_dir,
+                "out_dir": paths.out_dir,
+                "ckpt_dir": paths.ckpt_dir,
                 "rclone_path": rclone_remote_path,
                 "pull_globs": pull_globs,
                 "lease_reusable": False,
@@ -745,233 +668,39 @@ class ModelScopeProvider:
         )
 
     def poll(self, h: Handle) -> AttemptStatus:
-        elapsed = max(0.0, (utc_now() - h.started_at).total_seconds())
         notebook = self._notebook_from_handle(h)
-        rc_path = str(h.extra.get("rc_path") or "")
-        pid_path = str(h.extra.get("pid_path") or "")
-        telemetry_path = str(h.extra.get("telemetry_path") or "")
-        pid = h.extra.get("pid")
+        def exec_code(code: str, timeout: float) -> str:
+            ok, stdout, error = self.backend.execute_code(notebook, code, timeout_sec=timeout)
+            if not ok:
+                raise InfraTransientError("modelscope_exec_failed", error or "modelscope poll execute_code failed")
+            return stdout
 
-        poll_code = (
-            "import json, os\n"
-            f"rc_path = {rc_path!r}\n"
-            f"pid_path = {pid_path!r}\n"
-            f"telemetry_path = {telemetry_path!r}\n"
-            f"pid = {pid!r}\n"
-            "done = os.path.exists(rc_path)\n"
-            "rc = None\n"
-            "if done:\n"
-            "    raw_rc = open(rc_path, 'r', encoding='utf-8').read().strip()\n"
-            "    rc = int(raw_rc) if raw_rc.lstrip('-').isdigit() else 1\n"
-            "if pid is None and pid_path and os.path.exists(pid_path):\n"
-            "    raw_pid = open(pid_path, 'r', encoding='utf-8').read().strip()\n"
-            "    pid = int(raw_pid) if raw_pid.isdigit() else None\n"
-            "alive = False\n"
-            "if not done and pid is not None:\n"
-            "    try:\n"
-            "        os.waitpid(int(pid), os.WNOHANG)\n"
-            "    except ChildProcessError:\n"
-            "        pass\n"
-            "    try:\n"
-            "        os.kill(int(pid), 0)\n"
-            "        alive = True\n"
-            "    except ProcessLookupError:\n"
-            "        alive = False\n"
-            "    except PermissionError:\n"
-            "        alive = True\n"
-            "    if alive:\n"
-            "        stat_path = f'/proc/{int(pid)}/stat'\n"
-            "        if os.path.exists(stat_path):\n"
-            "            try:\n"
-            "                stat_txt = open(stat_path, 'r', encoding='utf-8').read()\n"
-            "                rparen = stat_txt.rfind(')')\n"
-            "                if rparen != -1 and stat_txt[rparen + 2 : rparen + 3] == 'Z':\n"
-            "                    alive = False\n"
-            "            except Exception:\n"
-            "                pass\n"
-            "telemetry = None\n"
-            "if telemetry_path and os.path.exists(telemetry_path):\n"
-            "    try:\n"
-            "        telemetry = json.loads(open(telemetry_path, 'r', encoding='utf-8').read())\n"
-            "    except Exception:\n"
-            "        telemetry = None\n"
-            "print(json.dumps({'done': done, 'rc': rc, 'alive': alive, 'telemetry': telemetry}))\n"
-        )
-        ok, stdout, err = self.backend.execute_code(notebook, poll_code, timeout_sec=30.0)
-        if not ok:
-            return AttemptStatus(
-                state=AttemptState.FAILED,
-                exit_code=None,
-                provider_signal="transient",
-                elapsed_sec=elapsed,
-                message=err or "modelscope poll execute_code failed",
-            )
-
-        text = stdout.strip()
-        if not text:
-            return AttemptStatus(
-                state=AttemptState.FAILED,
-                exit_code=None,
-                provider_signal="transient",
-                elapsed_sec=elapsed,
-                message="empty poll response from modelscope notebook",
-            )
-        try:
-            payload = json.loads(text.splitlines()[-1])
-        except json.JSONDecodeError:
-            return AttemptStatus(
-                state=AttemptState.FAILED,
-                exit_code=None,
-                provider_signal="transient",
-                elapsed_sec=elapsed,
-                message=f"malformed poll response: {text[:200]}",
-            )
-
-        telemetry = parse_colab_telemetry(payload.get("telemetry"))
-        if payload.get("done"):
-            rc = int(payload.get("rc", 1))
-            if rc == 0:
-                return AttemptStatus(
-                    state=AttemptState.SUCCEEDED,
-                    exit_code=0,
-                    elapsed_sec=elapsed,
-                    telemetry=telemetry,
-                )
-            return AttemptStatus(
-                state=AttemptState.FAILED,
-                exit_code=rc,
-                elapsed_sec=elapsed,
-                telemetry=telemetry,
-            )
-
-        if payload.get("alive"):
-            return AttemptStatus(
-                state=AttemptState.RUNNING,
-                elapsed_sec=elapsed,
-                telemetry=telemetry,
-            )
-
-        return AttemptStatus(
-            state=AttemptState.FAILED,
-            exit_code=-1,
-            provider_signal="runtime_recycled",
-            elapsed_sec=elapsed,
-            message="remote process exited without writing exit code",
-            telemetry=telemetry,
+        return poll_kernel_process(
+            exec_code, h, empty_message="empty poll response from modelscope notebook",
+            on_exec_error=lambda exc, elapsed: AttemptStatus(
+                state=AttemptState.FAILED, provider_signal="transient",
+                elapsed_sec=elapsed, message=str(exc),
+            ),
         )
 
     def logs(self, h: Handle, tail: int = 200) -> str:
-        log_path = str(h.extra.get("log_path") or "")
-        if not log_path:
-            return ""
         notebook = self._notebook_from_handle(h)
-        read_code = (
-            "import json, os\n"
-            f"log_path = {log_path!r}\n"
-            f"tail = {int(tail)!r}\n"
-            "text = ''\n"
-            "if os.path.exists(log_path):\n"
-            "    lines = open(log_path, 'r', encoding='utf-8', errors='replace').read().splitlines()\n"
-            "    text = '\\n'.join(lines[-tail:]) if tail > 0 else '\\n'.join(lines)\n"
-            "print(json.dumps({'log': text}))\n"
+        return read_kernel_logs(
+            lambda code, timeout: self._exec_checked(notebook, code, timeout_sec=timeout), h, tail=tail,
         )
-        ok, stdout, _ = self.backend.execute_code(notebook, read_code, timeout_sec=30.0)
-        if not ok or not stdout.strip():
-            return ""
-        try:
-            payload = json.loads(stdout.strip().splitlines()[-1])
-        except json.JSONDecodeError:
-            return stdout.strip()
-        return str(payload.get("log") or "")
 
     def fetch_outputs(self, h: Handle, dest: StoreURI) -> list[str]:
-        out_dir = str(h.extra.get("out_dir") or "")
-        pull_globs = [str(g) for g in (h.extra.get("pull_globs") or []) if str(g).strip()]
-        if not out_dir:
-            return []
         notebook = self._notebook_from_handle(h)
-        pull_code = (
-            "import base64, fnmatch, json, os\n"
-            f"root = {out_dir!r}\n"
-            f"pull_globs = {pull_globs!r}\n"
-            "files = {}\n"
-            "if root and os.path.isdir(root):\n"
-            "    root_real = os.path.realpath(root)\n"
-            "    for dirpath, dirnames, filenames in os.walk(root_real):\n"
-            "        dirnames.sort()\n"
-            "        for fname in sorted(filenames):\n"
-            "            full = os.path.join(dirpath, fname)\n"
-            "            if not os.path.isfile(full) or os.path.islink(full):\n"
-            "                continue\n"
-            "            real = os.path.realpath(full)\n"
-            "            if not (real == root_real or real.startswith(root_real + os.sep)):\n"
-            "                continue\n"
-            f"            if os.path.getsize(real) > {MAX_PULL_FILE_BYTES}:\n"
-            "                continue\n"
-            "            rel = os.path.relpath(real, root_real).replace(os.sep, '/')\n"
-            "            if pull_globs and not any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(fname, p) for p in pull_globs):\n"
-            "                continue\n"
-            "            with open(real, 'rb') as fh:\n"
-            "                files[rel] = base64.b64encode(fh.read()).decode('ascii')\n"
-            "print(json.dumps(files))\n"
+        return fetch_kernel_outputs(
+            lambda code, timeout: self._exec_checked(notebook, code, timeout_sec=timeout),
+            h, dest, max_pull_file_bytes=MAX_PULL_FILE_BYTES, filter_out_by_globs=True,
         )
-        stdout = self._exec_checked(notebook, pull_code, timeout_sec=60.0)
-        text = stdout.strip()
-        if not text:
-            return []
-        payload = json.loads(text.splitlines()[-1])
-        if not isinstance(payload, dict):
-            return []
-
-        dest_dir = Path(dest).expanduser()
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_resolved = dest_dir.resolve()
-        written: list[str] = []
-        for rel_path in sorted(payload.keys()):
-            cleaned = str(rel_path).replace("\\", "/")
-            parts = Path(cleaned).parts
-            if not cleaned or cleaned.startswith("/") or any(p in ("", ".", "..") for p in parts):
-                continue
-            target = (dest_dir / Path(*parts)).resolve()
-            try:
-                target.relative_to(dest_resolved)
-            except ValueError:
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(base64.b64decode(payload[rel_path]))
-            written.append(Path(*parts).as_posix())
-        return written
 
     def cancel(self, h: Handle) -> None:
         notebook = self._notebook_from_handle(h)
-        pid = h.extra.get("pid")
-        pid_path = str(h.extra.get("pid_path") or "")
-        rclone_path = str(h.extra.get("rclone_path") or "")
-        kill_code = (
-            "import os, signal\n"
-            f"pid = {pid!r}\n"
-            f"pid_path = {pid_path!r}\n"
-            f"rclone_path = {rclone_path!r}\n"
-            "if pid is None and pid_path and os.path.exists(pid_path):\n"
-            "    raw = open(pid_path, 'r', encoding='utf-8').read().strip()\n"
-            "    pid = int(raw) if raw.isdigit() else None\n"
-            "if pid is not None:\n"
-            "    try:\n"
-            "        os.killpg(int(pid), signal.SIGTERM)\n"
-            "    except ProcessLookupError:\n"
-            "        pass\n"
-            "    except PermissionError:\n"
-            "        try:\n"
-            "            os.kill(int(pid), signal.SIGTERM)\n"
-            "        except ProcessLookupError:\n"
-            "            pass\n"
-            "if rclone_path:\n"
-            "    try:\n"
-            "        os.remove(rclone_path)\n"
-            "    except FileNotFoundError:\n"
-            "        pass\n"
+        cancel_kernel_process(
+            lambda code, timeout: self._exec_checked(notebook, code, timeout_sec=timeout), h,
         )
-        self.backend.execute_code(notebook, kill_code, timeout_sec=30.0)
 
     def reap_orphans(self) -> list[str]:
         return []
@@ -1045,120 +774,3 @@ class ModelScopeProvider:
                 f"ModelScope execute_code failed on {notebook.instance_id}: {error or 'unknown error'}",
             )
         return stdout
-
-    def _stage_workspace(
-        self,
-        *,
-        notebook: ModelScopeNotebookInfo,
-        spec: JobSpec,
-        remote_root: str,
-        code_dir: str,
-        in_dir: str,
-        out_dir: str,
-        ckpt_dir: str,
-    ) -> None:
-        remote_tar = f"{remote_root}/code.tar.gz"
-        init_code = (
-            "import os, shutil\n"
-            f"os.makedirs({remote_root!r}, exist_ok=True)\n"
-            f"shutil.rmtree({code_dir!r}, ignore_errors=True)\n"
-            f"for d in ({code_dir!r}, {in_dir!r}, {out_dir!r}, {ckpt_dir!r}):\n"
-            "    os.makedirs(d, exist_ok=True)\n"
-        )
-        self._exec_checked(notebook, init_code, timeout_sec=30.0)
-
-        skip_code_bundle = bool(
-            spec.extra.get("skip_code_bundle") or spec.code.extra.get("skip_code_bundle")
-        )
-        code_uri = (spec.code.uri or "").strip()
-        if skip_code_bundle or not code_uri:
-            return
-
-        local_code = Path(code_uri).expanduser()
-        if not local_code.is_dir():
-            return
-
-        raw_extra_packages = spec.code.extra.get("extra_packages")
-        extra_packages = raw_extra_packages if isinstance(raw_extra_packages, Mapping) else None
-        raw_include_paths = spec.code.extra.get("include_paths")
-        include_paths = list(raw_include_paths) if isinstance(raw_include_paths, (list, tuple)) else None
-        raw_exclude_dirs = spec.code.extra.get("exclude_dirs")
-        extra_exclude_dirs = list(raw_exclude_dirs) if isinstance(raw_exclude_dirs, (list, tuple)) else None
-        raw_exclude_globs = spec.code.extra.get("exclude_globs")
-        exclude_globs = list(raw_exclude_globs) if isinstance(raw_exclude_globs, (list, tuple)) else None
-
-        bundle_bytes = pack_workspace_bundle(
-            local_code,
-            extra_packages=extra_packages,
-            include_paths=include_paths,
-            extra_exclude_dirs=extra_exclude_dirs,
-            exclude_globs=exclude_globs,
-        )
-        if not bundle_bytes:
-            return
-
-        self._exec_checked(
-            notebook,
-            f"open({remote_tar!r}, 'wb').close()\n",
-            timeout_sec=30.0,
-        )
-        chunk_step = max(3, (self.upload_raw_chunk_bytes // 3) * 3)
-        for offset in range(0, len(bundle_bytes), chunk_step):
-            chunk_b64 = base64.b64encode(bundle_bytes[offset : offset + chunk_step]).decode("ascii")
-            chunk_code = (
-                "import base64\n"
-                f"with open({remote_tar!r}, 'ab') as fh:\n"
-                f"    fh.write(base64.b64decode({chunk_b64!r}))\n"
-            )
-            self._exec_checked(notebook, chunk_code, timeout_sec=60.0)
-
-        extract_code = (
-            "import os, pathlib, tarfile\n"
-            f"code_root = pathlib.Path({code_dir!r}).resolve()\n"
-            f"with tarfile.open({remote_tar!r}, 'r:gz') as tf:\n"
-            "    for member in tf.getmembers():\n"
-            "        cleaned = str(member.name).replace('\\\\', '/').lstrip('/')\n"
-            "        parts = pathlib.Path(cleaned).parts\n"
-            "        if not cleaned or any(p in ('', '.', '..') for p in parts):\n"
-            "            continue\n"
-            "        target = (code_root / pathlib.Path(*parts)).resolve()\n"
-            "        try:\n"
-            "            target.relative_to(code_root)\n"
-            "        except ValueError:\n"
-            "            continue\n"
-            "        if member.isdir():\n"
-            "            target.mkdir(parents=True, exist_ok=True)\n"
-            "        elif member.isfile():\n"
-            "            target.parent.mkdir(parents=True, exist_ok=True)\n"
-            "            src = tf.extractfile(member)\n"
-            "            if src is not None:\n"
-            "                target.write_bytes(src.read())\n"
-            f"if os.path.exists({remote_tar!r}):\n"
-            f"    os.remove({remote_tar!r})\n"
-        )
-        self._exec_checked(notebook, extract_code, timeout_sec=60.0)
-
-    def _stage_rclone(
-        self,
-        *,
-        notebook: ModelScopeNotebookInfo,
-        spec: JobSpec,
-        remote_root: str,
-    ) -> str | None:
-        rclone_bytes = resolve_rclone_conf_bytes(spec, self.rclone_config_path)
-
-        if not rclone_bytes:
-            return None
-
-        rclone_remote_path = f"{remote_root}/.rclone.conf"
-        rclone_b64 = base64.b64encode(rclone_bytes).decode("ascii")
-        stage_code = (
-            "import base64, os\n"
-            f"p = {rclone_remote_path!r}\n"
-            "fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-            "with os.fdopen(fd, 'wb') as fh:\n"
-            f"    fh.write(base64.b64decode({rclone_b64!r}))\n"
-            "os.chmod(p, 0o600)\n"
-        )
-        self._exec_checked(notebook, stage_code, timeout_sec=30.0)
-        return rclone_remote_path
