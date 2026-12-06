@@ -342,6 +342,18 @@ def test_launch_skip_bundle_and_callable_runner(tmp_path, location):
     assert "export PYTHONPATH=" not in payload["script_body"]
 
 
+def test_launch_includes_remote_path_prefix(monkeypatch):
+    monkeypatch.setenv("GPUPIE_SSH_PATH_PREFIX", "/opt/envs/ml/.venv/bin:/opt/homebrew/bin")
+    runner = FakeCommandRunner(launch_response())
+    provider = SshHostProvider(host="gpu-box", runner=runner)
+    provider.launch(make_spec())
+    payload = json.loads(runner.calls[0][1])
+    assert (
+        'export PATH=/opt/envs/ml/.venv/bin:/opt/homebrew/bin:"${PATH:-}"'
+        in payload["script_body"]
+    )
+
+
 @pytest.mark.parametrize("text", [
     "Permission denied (publickey)", "PUBLICKEY", "Authentication failed", "Host key verification failed",
     "Too many authentication failures",

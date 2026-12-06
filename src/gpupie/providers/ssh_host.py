@@ -231,6 +231,7 @@ class SshHostProvider:
         speed_factor: float = 0.8,
         max_runtime_minutes: int = 1440,
         remote_runs_root: str = "/tmp/gpupie_runs",
+        remote_path_prefix: str | None = None,
         rclone_config_path: str | Path | None = None,
         ssh_bin: str = "ssh",
         runner: CommandRunner | Callable[..., CommandResult] | None = None,
@@ -255,6 +256,11 @@ class SshHostProvider:
         self.speed_factor = speed_factor
         self.max_runtime_minutes = max_runtime_minutes
         self.remote_runs_root = remote_runs_root.rstrip("/") or "/"
+        self.remote_path_prefix = (
+            remote_path_prefix
+            if remote_path_prefix is not None
+            else os.environ.get("GPUPIE_SSH_PATH_PREFIX", "")
+        ).strip()
         self.rclone_config_path = (
             rclone_config_path if rclone_config_path is not None
             else os.environ.get("GPUPIE_RCLONE_CONFIG") or os.environ.get("RCLONE_CONFIG")
@@ -412,6 +418,8 @@ class SshHostProvider:
         if rclone_bytes:
             env_vars["RCLONE_CONFIG"] = rclone_path
         exports = [f"export {key}={shlex.quote(value)}" for key, value in sorted(env_vars.items())]
+        if self.remote_path_prefix:
+            exports.append(f'export PATH={shlex.quote(self.remote_path_prefix)}:"${{PATH:-}}"')
         if code_bundle_b64:
             exports.append(f'export PYTHONPATH={shlex.quote(code_dir)}:"${{PYTHONPATH:-}}"')
         wrapped = build_colab_telemetry_wrapper(
