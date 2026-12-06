@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
+import lzma
 import os
 import re
 import shutil
@@ -16,7 +18,9 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
+from gpupie.bundle import WorkspaceBundleError
 from gpupie.providers._shared.quoting import evaluate_provider_quote
+from gpupie.providers._shared.staging import StagingSpec
 from gpupie.providers._shared.command import CommandResult, CommandRunner, SubprocessCommandRunner as _BaseSubprocessCommandRunner
 from gpupie.models import (
     AttemptState,
@@ -34,7 +38,7 @@ from gpupie.models import (
     UsageEvent,
     utc_now,
 )
-from gpupie.providers.modal import pack_code_bundle
+from gpupie.providers.modal import CodeBundleError, MODAL_MAX_BUNDLE_FILE_BYTES
 
 KAGGLE_POOL_NAME = "kaggle-weekly"
 KAGGLE_SKU = "kaggle-t4x2"
@@ -271,6 +275,9 @@ def render_runner_script(
     deadline_ts: int,
     timeout_sec: float | None = None,
     work_root: str = KAGGLE_WORKING_ROOT,
+    rclone_conf_b64: str = "",
+    extra_env: Mapping[str, str] | None = None,
+    pull_globs: Sequence[str] | None = None,
 ) -> str:
     config = {
         "entry": list(entry),
@@ -279,11 +286,14 @@ def render_runner_script(
         "deadline": str(deadline_ts),
         "timeout_sec": timeout_sec,
         "work_root": work_root,
+        "env": dict(extra_env or {}),
+        "pull_globs": list(pull_globs or ()),
     }
     config_json = json.dumps(config, sort_keys=True)
     return (
         "from __future__ import annotations\n"
         "import base64\n"
+        "import fnmatch\n"
         "import io\n"
         "import json\n"
         "import os\n"
@@ -291,9 +301,11 @@ def render_runner_script(
         "import subprocess\n"
         "import sys\n"
         "import tarfile\n"
+        "import tempfile\n"
         "import time\n"
         "from pathlib import Path\n\n"
         f"CODE_BUNDLE_B64 = {code_bundle_b64!r}\n"
+        f"RCLONE_CONF_B64 = {rclone_conf_b64!r}\n"
         f"CONFIG = json.loads({config_json!r})\n\n"
         "def main() -> int:\n"
         "    t0 = time.monotonic()\n"
@@ -307,10 +319,19 @@ def render_runner_script(
         "    shutil.rmtree(code_dir, ignore_errors=True)\n"
         "    for d in (work_root, code_dir, in_dir, out_dir, ckpt_dir):\n"
         "        d.mkdir(parents=True, exist_ok=True)\n\n"
-        "    bundle_bytes = base64.b64decode(CODE_BUNDLE_B64.encode('ascii'))\n"
-        "    with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode='r:gz') as tf:\n"
-        "        tf.extractall(code_dir, filter='data')\n\n"
+        "    if CODE_BUNDLE_B64:\n"
+        "        bundle_bytes = base64.b64decode(CODE_BUNDLE_B64.encode('ascii'))\n"
+        "        tar_mode = 'r:xz' if bundle_bytes[:6] == b'\\xfd7zXZ\\x00' else 'r:gz'\n"
+        "        with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode=tar_mode) as tf:\n"
+        "            tf.extractall(code_dir, filter='data')\n\n"
         "    env = dict(os.environ)\n"
+        "    env.update(CONFIG.get('env') or {})\n"
+        "    python_paths = [str(code_dir)]\n"
+        "    if (code_dir / 'scripts').is_dir():\n"
+        "        python_paths.append(str(code_dir / 'scripts'))\n"
+        "    if env.get('PYTHONPATH'):\n"
+        "        python_paths.append(env['PYTHONPATH'])\n"
+        "    env['PYTHONPATH'] = os.pathsep.join(python_paths)\n"
         "    env['MAGPIE_IN'] = str(in_dir)\n"
         "    env['MAGPIE_OUT'] = str(out_dir)\n"
         "    env['MAGPIE_CKPT'] = str(ckpt_dir)\n"
@@ -322,7 +343,13 @@ def render_runner_script(
         "    provider_signal = None\n"
         "    error_msg = ''\n"
         "    timeout_sec = CONFIG.get('timeout_sec')\n"
+        "    rclone_path = None\n"
         "    try:\n"
+        "        if RCLONE_CONF_B64:\n"
+        "            rclone_path = Path(tempfile.gettempdir()) / f'.gpupie_kaggle_rclone_{os.getpid()}.conf'\n"
+        "            rclone_path.write_bytes(base64.b64decode(RCLONE_CONF_B64))\n"
+        "            rclone_path.chmod(0o600)\n"
+        "            env['RCLONE_CONFIG'] = str(rclone_path)\n"
         "        proc = subprocess.run(\n"
         "            list(CONFIG['entry']),\n"
         "            cwd=str(code_dir),\n"
@@ -346,7 +373,26 @@ def render_runner_script(
         "    except Exception as exc:\n"
         "        returncode = 1\n"
         "        error_msg = f'{type(exc).__name__}: {exc}'\n"
-        "        combined_log = error_msg\n\n"
+        "        combined_log = error_msg\n"
+        "    finally:\n"
+        "        if rclone_path is not None:\n"
+        "            rclone_path.unlink(missing_ok=True)\n\n"
+        "    if CONFIG.get('pull_globs') and code_dir.is_dir():\n"
+        "        out_resolved = out_dir.resolve()\n"
+        "        for dirpath, dirnames, filenames in os.walk(code_dir):\n"
+        "            dirnames[:] = [name for name in dirnames if not (Path(dirpath) / name).is_symlink()]\n"
+        "            for name in filenames:\n"
+        "                p = Path(dirpath) / name\n"
+        "                if p.is_symlink() or not p.is_file():\n"
+        "                    continue\n"
+        "                rel = p.relative_to(code_dir).as_posix()\n"
+        "                if not any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(p.name, pat) for pat in CONFIG['pull_globs']):\n"
+        "                    continue\n"
+        "                dst = out_dir / rel\n"
+        "                if not dst.resolve().is_relative_to(out_resolved) or dst.exists() or dst.is_symlink():\n"
+        "                    continue\n"
+        "                dst.parent.mkdir(parents=True, exist_ok=True)\n"
+        "                shutil.copy2(p, dst)\n\n"
         "    elapsed_sec = round(max(0.0, time.monotonic() - t0), 3)\n"
         "    log_path.write_text(combined_log, encoding='utf-8')\n"
         "    rc_payload = {\n"
@@ -415,6 +461,7 @@ class KaggleProvider:
         kaggle_json_path: str | Path = DEFAULT_KAGGLE_JSON_PATH,
         runner: CommandRunner | None = None,
         work_root: str | Path | None = None,
+        rclone_config_path: str | Path | None = None,
         kaggle_bin: str = "kaggle",
         cli_timeout_sec: float = KAGGLE_CLI_TIMEOUT_SEC,
         env: Mapping[str, str] | None = None,
@@ -425,6 +472,7 @@ class KaggleProvider:
         self.kaggle_json_path = Path(kaggle_json_path)
         self.runner: CommandRunner = runner if runner is not None else SubprocessCommandRunner()
         self.work_root = Path(work_root).expanduser() if work_root is not None else None
+        self.rclone_config_path = rclone_config_path
         self.kaggle_bin = kaggle_bin
         self.cli_timeout_sec = cli_timeout_sec
         self._env_override = env
@@ -472,13 +520,36 @@ class KaggleProvider:
         sku = self.capabilities().skus[0]
         attempt = int(spec.extra.get("_attempt", 1))
         code_root = self._resolve_code_root(spec)
-        code_bundle = pack_code_bundle(code_root)
-        code_bundle_b64 = base64.b64encode(code_bundle).decode("ascii")
+        staged_spec = spec
+        if str(code_root) != (spec.code.uri or ""):
+            staged_spec = spec.model_copy(update={"code": spec.code.model_copy(update={"uri": str(code_root)})})
+        deadline_ts = int(time.time() + spec.max_minutes * 60)
+        try:
+            staging = StagingSpec.from_job_spec(
+                staged_spec,
+                in_dir=f"{KAGGLE_WORKING_ROOT}/magpie_in",
+                out_dir=f"{KAGGLE_WORKING_ROOT}/magpie_out",
+                ckpt_dir=f"{KAGGLE_WORKING_ROOT}/magpie_ckpt",
+                code_dir=f"{KAGGLE_WORKING_ROOT}/magpie_code",
+                attempt=attempt,
+                deadline=deadline_ts,
+                provider_rclone_config_path=self.rclone_config_path,
+                rclone_remote_path=None,
+                allow_env_default=False,
+                max_file_bytes=MODAL_MAX_BUNDLE_FILE_BYTES,
+                strict_max_size=True,
+                strip_magpie=True,
+            )
+        except WorkspaceBundleError as exc:
+            raise CodeBundleError(str(exc)) from exc
+        code_bundle_b64 = (
+            base64.b64encode(lzma.compress(gzip.decompress(staging.code_bundle), preset=6)).decode("ascii")
+            if staging.code_bundle is not None else ""
+        )
 
         kernel_slug_part = build_kernel_slug(spec.job_id, attempt)
         full_slug = f"{creds.username}/{kernel_slug_part}"
         kernel_dir = self._make_temp_dir(prefix=f"gpupie-kaggle-{kernel_slug_part}-")
-        deadline_ts = int(time.time() + spec.max_minutes * 60)
         job_timeout_sec = float(min(KAGGLE_MAX_RUNTIME_MINUTES * 60, max(60, spec.max_minutes * 60)))
 
         metadata = {
@@ -506,6 +577,9 @@ class KaggleProvider:
                 attempt=attempt,
                 deadline_ts=deadline_ts,
                 timeout_sec=job_timeout_sec,
+                rclone_conf_b64=staging.rclone_conf_b64,
+                extra_env={k: v for k, v in staging.env_vars.items() if not k.startswith("MAGPIE_")},
+                pull_globs=[str(g) for g in (spec.extra.get("pull_globs") or []) if str(g).strip()],
             ),
             encoding="utf-8",
         )

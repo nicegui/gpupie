@@ -81,7 +81,7 @@ def build_runtime(
             LocalProvider(runs_root=runs_root, **_slot_kwargs("local")),
             ModalProvider(rclone_config_path=effective_rclone, **_slot_kwargs("modal")),
             ColabProvider(rclone_config_path=effective_rclone, **_slot_kwargs("colab")),
-            KaggleProvider(**_slot_kwargs("kaggle")),
+            KaggleProvider(rclone_config_path=effective_rclone, **_slot_kwargs("kaggle")),
             HFJobsProvider(**_slot_kwargs("hf_jobs")),
             GcpVmProvider(rclone_config_path=effective_rclone, **_slot_kwargs("gcp_vm")),
             ModelScopeProvider(rclone_config_path=effective_rclone, **_slot_kwargs("modelscope")),
