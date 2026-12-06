@@ -69,12 +69,21 @@ _AUTH_MARKERS: tuple[str, ...] = (
 )
 
 _QUOTA_MARKERS: tuple[str, ...] = (
-    "quota",
     "weekly gpu",
     "gpu quota",
-    "limit exceeded",
     "exceeded your gpu",
+    "quota",
+    "limit exceeded",
+)
+
+_CAPACITY_MARKERS: tuple[str, ...] = (
     "maximum number of",
+    "no gpu available",
+    "out of capacity",
+    "capacity",
+)
+
+_RATE_LIMIT_MARKERS: tuple[str, ...] = (
     "too many requests",
     "429",
 )
@@ -250,8 +259,12 @@ def _classify_cli_failure_signal(text: str) -> tuple[FailureClass, str]:
     lower = text.lower()
     if any(marker in lower for marker in _QUOTA_MARKERS):
         return FailureClass.QUOTA_EXHAUSTED, "quota_exhausted"
+    if any(marker in lower for marker in _CAPACITY_MARKERS):
+        return FailureClass.CAPACITY, "capacity_kaggle"
     if any(marker in lower for marker in _AUTH_MARKERS):
         return FailureClass.AUTH, "auth_kaggle_cli"
+    if any(marker in lower for marker in _RATE_LIMIT_MARKERS):
+        return FailureClass.INFRA_TRANSIENT, "transient_kaggle_rate_limit"
     if any(marker in lower for marker in _TRANSIENT_MARKERS):
         return FailureClass.INFRA_TRANSIENT, "transient_kaggle_cli"
     return FailureClass.INFRA_TRANSIENT, "transient_kaggle_error"
@@ -621,6 +634,7 @@ class KaggleProvider:
         elapsed = self._elapsed_for(h)
 
         if any(marker in combined.lower() for marker in _QUOTA_MARKERS):
+            self._record_cli_error_log(h, combined)
             self._mark_terminal(h, elapsed)
             return AttemptStatus(
                 state=AttemptState.FAILED,
@@ -632,6 +646,7 @@ class KaggleProvider:
 
         if result.returncode != 0:
             failure_class, signal = _classify_cli_failure_signal(combined)
+            self._record_cli_error_log(h, combined)
             self._mark_terminal(h, elapsed)
             return AttemptStatus(
                 state=AttemptState.FAILED,
@@ -926,6 +941,15 @@ class KaggleProvider:
             if rc_payload is not None:
                 tracked.rc_payload = rc_payload
         return True
+
+    def _record_cli_error_log(self, h: Handle, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            tracked = self._runs.get(h.remote_id)
+            if tracked is not None and not tracked.log_tail:
+                tracked.log_tail = cleaned
 
     def _get_rc_payload(self, h: Handle) -> dict[str, Any] | None:
         with self._lock:

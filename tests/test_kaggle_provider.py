@@ -545,3 +545,35 @@ def test_cancel_invokes_remote_delete_and_handles_errors_cleanly(tmp_path: Path)
     assert status_err.state == AttemptState.CANCELLED
     assert status_err.extra.get("cancel_status") == "unsupported"
     assert "invalid choice" in status_err.extra.get("cancel_error", "")
+
+
+def test_poll_separates_rate_limit_and_session_capacity_from_quota(tmp_path: Path) -> None:
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    (code_dir / "a.py").write_text("print('x')\n", encoding="utf-8")
+    spec = JobSpec(job_id="kaggle-signals", code=CodeRef(uri=str(code_dir)), entry=["python", "a.py"])
+    env = {"KAGGLE_USERNAME": "alice", "KAGGLE_KEY": "secret"}
+
+    rl_runner = FakeKaggleRunner(
+        status_sequence=[CommandResult(returncode=1, stderr="429 Too Many Requests")]
+    )
+    p_rl = KaggleProvider(runner=rl_runner, work_root=tmp_path / "w1", env=env)
+    h_rl = p_rl.launch(spec)
+    st_rl = p_rl.poll(h_rl)
+    assert st_rl.state == AttemptState.FAILED
+    assert st_rl.provider_signal == "transient_kaggle_rate_limit"
+    assert classify_failure(st_rl.exit_code, st_rl.message, st_rl.provider_signal) == FailureClass.INFRA_TRANSIENT
+    assert "429 Too Many Requests" in p_rl.logs(h_rl)
+
+    cap_runner = FakeKaggleRunner(
+        status_sequence=[
+            CommandResult(returncode=1, stderr="Maximum number of active GPU sessions reached")
+        ]
+    )
+    p_cap = KaggleProvider(runner=cap_runner, work_root=tmp_path / "w2", env=env)
+    h_cap = p_cap.launch(spec)
+    st_cap = p_cap.poll(h_cap)
+    assert st_cap.state == AttemptState.FAILED
+    assert st_cap.provider_signal == "capacity_kaggle"
+    assert classify_failure(st_cap.exit_code, st_cap.message, st_cap.provider_signal) == FailureClass.CAPACITY
+    assert "Maximum number of active GPU sessions" in p_cap.logs(h_cap)
