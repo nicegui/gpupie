@@ -5,6 +5,7 @@ from gpupie.providers.kaggle import KaggleProvider
 from gpupie.providers.local import LocalProvider
 from gpupie.providers.modal import ModalProvider
 from gpupie.providers.modelscope import ModelScopeProvider
+from gpupie.providers.ssh_host import SshHostProvider
 
 __all__ = [
     "ColabProvider",
@@ -14,4 +15,5 @@ __all__ = [
     "LocalProvider",
     "ModalProvider",
     "ModelScopeProvider",
+    "SshHostProvider",
 ]

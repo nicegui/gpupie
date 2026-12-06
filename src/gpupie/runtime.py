@@ -14,6 +14,7 @@ from gpupie.providers import (
     LocalProvider,
     ModalProvider,
     ModelScopeProvider,
+    SshHostProvider,
 )
 from gpupie.router import Router
 from gpupie.runner import JobRunner
@@ -86,6 +87,21 @@ def build_runtime(
             ModelScopeProvider(rclone_config_path=effective_rclone, **_slot_kwargs("modelscope")),
         ]
     )
+    if providers is None and os.environ.get("GPUPIE_SSH_HOST", "").strip():
+        ssh_provider = SshHostProvider(rclone_config_path=effective_rclone, **_slot_kwargs("ssh_host"))
+        if ledger.get_pool(ssh_provider.pool_name) is None:
+            ledger.upsert_pool(
+                Pool(
+                    name=ssh_provider.pool_name,
+                    provider="ssh_host",
+                    unit="none",
+                    granted=0.0,
+                    safety_cap_ratio=1.0,
+                    cash_equiv_rate=0.0,
+                ),
+                preserve_usage=True,
+            )
+        active_providers.append(ssh_provider)
     router = Router(providers=active_providers, ledger=ledger)
     runner = JobRunner(router=router, ledger=ledger, outputs_root=outputs_root)
     return Runtime(ledger=ledger, router=router, runner=runner, providers=active_providers)
