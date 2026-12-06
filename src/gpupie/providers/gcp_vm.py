@@ -7,16 +7,17 @@ import math
 import os
 import re
 import shlex
-import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
-from gpupie.bundle import pack_workspace_bundle
+from gpupie.providers._shared.quoting import evaluate_provider_quote, gpu_matches
+from gpupie.providers._shared.command import CommandResult, CommandRunner, SubprocessCommandRunner
+from gpupie.providers._shared.staging import safe_rel_output_path as _safe_rel_output_path, StagingSpec
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -28,13 +29,11 @@ from gpupie.models import (
     QuotaState,
     Quote,
     Reject,
-    RejectReason,
     SkuSpec,
     StoreURI,
     UsageEvent,
     utc_now,
 )
-from gpupie.router import compute_shadow_rate
 from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
 
 GCP_VM_DEFAULT_PROJECT = "my-gcp-project"
@@ -78,10 +77,6 @@ GCP_VM_DEFAULT_CREATE_TIMEOUT_SEC = 600.0
 GCP_VM_DEFAULT_SSH_POLL_INTERVAL_SEC = 2.0
 GCP_VM_REMOTE_RUNS_ROOT = "/tmp/gpupie_runs"
 
-_URGENCY_ALPHA: dict[str, float] = {
-    "batch": 0.0001,
-    "interactive": 0.001,
-}
 
 _STOPPED_VM_STATES: frozenset[str] = frozenset({"TERMINATED", "STOPPED", "SUSPENDED"})
 _TRANSITION_VM_STATES: frozenset[str] = frozenset({"PROVISIONING", "STAGING", "STOPPING", "SUSPENDING"})
@@ -310,59 +305,6 @@ class InfraTransientError(GcpVmProviderError):
             failure_class=FailureClass.INFRA_TRANSIENT,
             provider_signal=provider_signal,
         )
-
-
-@dataclass(frozen=True)
-class CommandResult:
-    returncode: int
-    stdout: str = ""
-    stderr: str = ""
-
-
-@runtime_checkable
-class CommandRunner(Protocol):
-    def run(
-        self,
-        args: Sequence[str],
-        *,
-        env: Mapping[str, str] | None = None,
-        input_text: str | None = None,
-        timeout_sec: float | None = None,
-    ) -> CommandResult: ...
-
-
-class SubprocessCommandRunner:
-    def run(
-        self,
-        args: Sequence[str],
-        *,
-        env: Mapping[str, str] | None = None,
-        input_text: str | None = None,
-        timeout_sec: float | None = None,
-    ) -> CommandResult:
-        merged_env = dict(os.environ)
-        if env:
-            merged_env.update(env)
-        try:
-            proc = subprocess.run(
-                list(args),
-                env=merged_env,
-                input=input_text,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-            return CommandResult(
-                returncode=proc.returncode,
-                stdout=proc.stdout or "",
-                stderr=proc.stderr or "",
-            )
-        except FileNotFoundError as exc:
-            return CommandResult(returncode=127, stdout="", stderr=f"CLI not found: {exc}")
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-            return CommandResult(returncode=124, stdout=stdout, stderr=stderr or "gcloud command timed out")
 
 
 def _parse_bool_env(raw: str | None, default: bool) -> bool:
@@ -597,7 +539,7 @@ def fetch_gcp_billing_summary(
     cmd.append(sql)
 
     active_runner: CommandRunner | Callable[..., CommandResult] = (
-        runner if runner is not None else SubprocessCommandRunner()
+        runner if runner is not None else SubprocessCommandRunner(timeout_label="gcloud")
     )
     try:
         if isinstance(active_runner, CommandRunner):
@@ -617,27 +559,6 @@ def _sanitize_path_segment(raw: str) -> str:
     return cleaned or "job"
 
 
-def _safe_rel_output_path(raw: str) -> str | None:
-    cleaned = str(raw).strip().replace("\\", "/")
-    if not cleaned or cleaned.startswith("/"):
-        return None
-    parts = Path(cleaned).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        return None
-    return Path(*parts).as_posix()
-
-
-def _read_rclone_conf(rclone_config_path: str | Path | None) -> bytes | None:
-    if not rclone_config_path:
-        return None
-    candidate = Path(rclone_config_path).expanduser()
-    if not candidate.is_file():
-        return None
-    try:
-        data = candidate.read_bytes()
-    except OSError:
-        return None
-    return data if data else None
 
 
 def _classify_gcloud_error(text: str) -> tuple[FailureClass, str]:
@@ -800,7 +721,7 @@ class GcpVmProvider:
         self.rclone_config_path = rclone_config_path
         self.remote_runs_root = remote_runs_root.rstrip("/") or GCP_VM_REMOTE_RUNS_ROOT
         self.runner: CommandRunner | Callable[..., CommandResult] = (
-            runner if runner is not None else SubprocessCommandRunner()
+            runner if runner is not None else SubprocessCommandRunner(timeout_label="gcloud")
         )
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
@@ -842,187 +763,18 @@ class GcpVmProvider:
             },
         )
 
+    @staticmethod
+    def matches_gpu(requested_gpu: str | None, sku_gpu: str | None) -> bool:
+        return requested_gpu == "none" or gpu_matches(requested_gpu, sku_gpu)
+
     def quote(self, spec: JobSpec, state: QuotaState, now: datetime | None = None) -> Quote | Reject:
-        ts = now or utc_now()
-        if self.name in state.circuit_broken:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.COOLDOWN,
-                detail="provider circuit-broken after auth failure",
-            )
+        return evaluate_provider_quote(self, spec, state, now=now)
 
-        slot = state.slots.get(self.name)
-        active_slots = slot.active if slot is not None else 0
-        slot_limit = slot.limit if slot is not None else self.max_slots
-        if slot_limit <= 0 or active_slots >= slot_limit:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.NO_SLOT,
-                detail=f"slots full ({active_slots}/{slot_limit})",
-            )
+    def quote_extra(self, sku: SkuSpec, spec: JobSpec) -> dict[str, Any]:
+        return {"project": self.project, "zone": self.zone, "instance": self.instance, "hourly_rate_usd": self.units_per_hour}
 
-        req_gpu = spec.resources.gpu
-        if req_gpu is not None and req_gpu not in ("none", self.gpu):
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested gpu={req_gpu}, sku has {self.gpu}",
-            )
-
-        if self.gpus < spec.resources.gpus:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested {spec.resources.gpus} GPUs, sku has {self.gpus}",
-            )
-
-        if self.vram_gb < spec.resources.min_vram_gb:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.VRAM,
-                detail=f"sku vram {self.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
-            )
-
-        if self.cpu_cores > 0 and spec.resources.cpu > self.cpu_cores:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.INSUFFICIENT_CPU,
-                detail=f"sku cpu_cores {self.cpu_cores} < requested cpu {spec.resources.cpu}",
-            )
-
-        if self.mem_gb > 0 and spec.resources.mem_gb > self.mem_gb:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.INSUFFICIENT_MEM,
-                detail=f"sku mem_gb {self.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
-            )
-
-        if not spec.checkpointable and spec.max_minutes > self.max_runtime_minutes * 0.8:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.RUNTIME_LIMIT,
-                detail=f"max_minutes {spec.max_minutes} > 80% of cap {self.max_runtime_minutes}",
-            )
-        if spec.checkpointable and spec.max_minutes > self.max_runtime_minutes:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.RUNTIME_LIMIT,
-                detail=f"max_minutes {spec.max_minutes} > cap {self.max_runtime_minutes}",
-            )
-
-        cooldown = state.cooldowns.get((self.name, self.sku_name))
-        if cooldown is not None and cooldown.until > ts:
-            return Reject(
-                provider=self.name,
-                sku=self.sku_name,
-                pool=self.pool_name,
-                reason=RejectReason.COOLDOWN,
-                detail=f"cooldown until {cooldown.until.isoformat()} ({cooldown.reason})",
-            )
-
-        est_minutes = spec.est_minutes if spec.est_minutes is not None else spec.max_minutes
-        est_run_sec = max(1, int((est_minutes * 60) / max(self.speed_factor, 0.05)))
-        est_start_sec = max(0, self.setup_sec)
-        est_cost_units = round(((est_run_sec + est_start_sec) / 3600.0) * self.units_per_hour, 6)
-
-        pool = state.pools.get(self.pool_name)
-        reasons: list[str] = []
-        est_cash_usd = 0.0
-
-        if pool is not None:
-            if pool.exhausted_until is not None and pool.exhausted_until > ts:
-                return Reject(
-                    provider=self.name,
-                    sku=self.sku_name,
-                    pool=self.pool_name,
-                    reason=RejectReason.POOL_EMPTY,
-                    detail=f"pool exhausted until {pool.exhausted_until.isoformat()}",
-                )
-
-            if pool.unit != "none":
-                required_with_margin = est_cost_units * 1.2
-                if required_with_margin > 0 and pool.remaining <= required_with_margin:
-                    return Reject(
-                        provider=self.name,
-                        sku=self.sku_name,
-                        pool=self.pool_name,
-                        reason=RejectReason.POOL_EMPTY,
-                        detail=f"remaining {pool.remaining:.3f} {pool.unit} <= required {required_with_margin:.3f}",
-                    )
-
-            if pool.is_cash:
-                cash_rate = pool.cash_equiv_rate if pool.cash_equiv_rate > 0 else (1.0 if pool.unit == "usd" else 0.0)
-                est_cash_usd = round(est_cost_units * cash_rate, 6)
-                if est_cash_usd > spec.max_cash_usd:
-                    return Reject(
-                        provider=self.name,
-                        sku=self.sku_name,
-                        pool=self.pool_name,
-                        reason=RejectReason.CASH_CAP,
-                        detail=f"est_cash_usd {est_cash_usd:.2f} > max_cash_usd {spec.max_cash_usd:.2f}",
-                    )
-
-            shadow_rate, rate_reason = compute_shadow_rate(pool, ts)
-            if pool.is_cash and shadow_rate == 0.0 and pool.unit == "usd":
-                shadow_rate = 1.0
-            shadow_cost_usd = round(est_cost_units * shadow_rate, 6)
-            reasons.append(rate_reason)
-        else:
-            est_cash_usd = est_cost_units
-            if est_cash_usd > spec.max_cash_usd:
-                return Reject(
-                    provider=self.name,
-                    sku=self.sku_name,
-                    pool=self.pool_name,
-                    reason=RejectReason.CASH_CAP,
-                    detail=f"est_cash_usd {est_cash_usd:.2f} > max_cash_usd {spec.max_cash_usd:.2f}",
-                )
-            shadow_cost_usd = est_cash_usd
-            reasons.append("cash overflow default (lambda=1.0000)")
-
-        alpha = _URGENCY_ALPHA[spec.urgency]
-        score = shadow_cost_usd + alpha * (est_start_sec + est_run_sec)
-        reasons.append(f"rate=${self.units_per_hour:.2f}/h")
-        reasons.append(f"instance={self.project}/{self.zone}/{self.instance}")
-        reasons.append(f"est_total_sec={est_start_sec + est_run_sec}")
-
-        return Quote(
-            provider=self.name,
-            sku=self.sku_name,
-            pool=self.pool_name,
-            est_cost_units=est_cost_units,
-            shadow_cost_usd=shadow_cost_usd,
-            est_cash_usd=est_cash_usd,
-            est_start_sec=est_start_sec,
-            est_run_sec=est_run_sec,
-            score=score,
-            vram_gb=self.vram_gb,
-            reasons=reasons,
-            extra={
-                "project": self.project,
-                "zone": self.zone,
-                "instance": self.instance,
-                "hourly_rate_usd": self.units_per_hour,
-            },
-        )
+    def quote_reasons(self, sku: SkuSpec, spec: JobSpec) -> list[str]:
+        return [f"rate=${self.units_per_hour:.2f}/h", f"instance={self.project}/{self.zone}/{self.instance}"]
 
     def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
         attempt = int(spec.extra.get("_attempt", 1))
@@ -1043,78 +795,14 @@ class GcpVmProvider:
 
         deadline_ts = int(time.time() + max(1, int(spec.max_minutes)) * 60)
         env_vars: dict[str, str] = {}
-        extra_env = spec.extra.get("env")
-        if isinstance(extra_env, Mapping):
-            for key, value in extra_env.items():
-                env_vars[str(key)] = str(value)
-        env_vars.update(
-            {
-                "MAGPIE_IN": str(spec.extra.get("magpie_in") or in_dir),
-                "MAGPIE_OUT": str(spec.extra.get("magpie_out") or out_dir),
-                "MAGPIE_CKPT": str(spec.extra.get("magpie_ckpt") or ckpt_dir),
-                "MAGPIE_JOB_ID": spec.job_id,
-                "MAGPIE_ATTEMPT": str(attempt),
-                "MAGPIE_DEADLINE": str(deadline_ts),
-            }
+        staging = StagingSpec.from_job_spec(
+            spec, in_dir=in_dir, out_dir=out_dir, ckpt_dir=ckpt_dir, code_dir=code_dir,
+            attempt=attempt, deadline=deadline_ts, provider_rclone_config_path=self.rclone_config_path,
+            rclone_remote_path=rclone_path,
         )
-
-        code_bundle_b64 = ""
-        skip_code_bundle = bool(
-            spec.extra.get("skip_code_bundle") or spec.code.extra.get("skip_code_bundle")
-        )
-        code_uri = (spec.code.uri or "").strip()
-        if not skip_code_bundle and code_uri:
-            code_path = Path(code_uri).expanduser()
-            if code_path.is_dir():
-                raw_extra_packages = spec.code.extra.get("extra_packages")
-                extra_packages = (
-                    raw_extra_packages if isinstance(raw_extra_packages, Mapping) else None
-                )
-                raw_include_paths = spec.code.extra.get("include_paths")
-                include_paths = (
-                    list(raw_include_paths)
-                    if isinstance(raw_include_paths, (list, tuple))
-                    else None
-                )
-                raw_exclude_dirs = spec.code.extra.get("exclude_dirs")
-                extra_exclude_dirs = (
-                    list(raw_exclude_dirs)
-                    if isinstance(raw_exclude_dirs, (list, tuple))
-                    else None
-                )
-                raw_exclude_globs = spec.code.extra.get("exclude_globs")
-                exclude_globs = (
-                    list(raw_exclude_globs)
-                    if isinstance(raw_exclude_globs, (list, tuple))
-                    else None
-                )
-                bundle_bytes = pack_workspace_bundle(
-                    code_path,
-                    extra_packages=extra_packages,
-                    include_paths=include_paths,
-                    extra_exclude_dirs=extra_exclude_dirs,
-                    exclude_globs=exclude_globs,
-                )
-                code_bundle_b64 = base64.b64encode(bundle_bytes).decode("ascii")
-
-        rclone_conf_b64 = ""
-        rclone_override = (
-            spec.extra.get("rclone_config_path")
-            or spec.extra.get("rclone_config")
-            or spec.extra.get("rclone_conf_path")
-        )
-        rclone_cfg_path = rclone_override if rclone_override is not None else self.rclone_config_path
-        raw_rclone_conf = spec.extra.get("rclone_conf")
-        rclone_bytes: bytes | None = None
-        if isinstance(raw_rclone_conf, bytes) and raw_rclone_conf:
-            rclone_bytes = raw_rclone_conf
-        elif isinstance(raw_rclone_conf, str) and raw_rclone_conf:
-            rclone_bytes = raw_rclone_conf.encode("utf-8")
-        else:
-            rclone_bytes = _read_rclone_conf(rclone_cfg_path)
-        if rclone_bytes:
-            rclone_conf_b64 = base64.b64encode(rclone_bytes).decode("ascii")
-            env_vars["RCLONE_CONFIG"] = rclone_path
+        env_vars = staging.env_vars
+        code_bundle_b64 = staging.code_bundle_b64
+        rclone_conf_b64 = staging.rclone_conf_b64
 
         export_lines = [f"export {key}={shlex.quote(val)}" for key, val in sorted(env_vars.items())]
         if code_bundle_b64:

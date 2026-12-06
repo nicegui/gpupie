@@ -10,12 +10,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal
 from uuid import uuid4
 
+from gpupie.providers._shared.quoting import evaluate_provider_quote
+from gpupie.providers._shared.command import CommandResult, CommandRunner, SubprocessCommandRunner as _BaseSubprocessCommandRunner
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -27,14 +29,12 @@ from gpupie.models import (
     QuotaState,
     Quote,
     Reject,
-    RejectReason,
     SkuSpec,
     StoreURI,
     UsageEvent,
     utc_now,
 )
 from gpupie.providers.modal import pack_code_bundle
-from gpupie.router import compute_shadow_rate, gpu_matches
 
 KAGGLE_POOL_NAME = "kaggle-weekly"
 KAGGLE_SKU = "kaggle-t4x2"
@@ -52,10 +52,6 @@ KAGGLE_WORKING_ROOT = "/kaggle/working"
 KAGGLE_CLI_TIMEOUT_SEC = 120.0
 DEFAULT_KAGGLE_JSON_PATH = Path.home() / ".kaggle" / "kaggle.json"
 
-_URGENCY_ALPHA: dict[str, float] = {
-    "batch": 0.0001,
-    "interactive": 0.001,
-}
 
 _AUTH_MARKERS: tuple[str, ...] = (
     "401",
@@ -136,62 +132,33 @@ class KaggleCredentials:
     source: Literal["env_key", "env_token", "kaggle_json", "access_token"] = "env_key"
 
 
-@dataclass(frozen=True)
-class CommandResult:
-    returncode: int
-    stdout: str = ""
-    stderr: str = ""
+class SubprocessCommandRunner(_BaseSubprocessCommandRunner):
+    def __init__(self) -> None:
+        super().__init__(merge_os_env=False)
 
-
-@runtime_checkable
-class CommandRunner(Protocol):
     def run(
-        self,
-        args: Sequence[str],
-        *,
-        env: Mapping[str, str] | None = None,
-        cwd: str | Path | None = None,
-        timeout_sec: float | None = None,
-    ) -> CommandResult: ...
-
-
-class SubprocessCommandRunner:
-    def run(
-        self,
-        args: Sequence[str],
-        *,
-        env: Mapping[str, str] | None = None,
-        cwd: str | Path | None = None,
+        self, args: Sequence[str], *, env: Mapping[str, str] | None = None,
+        input_text: str | None = None, cwd: str | Path | None = None,
         timeout_sec: float | None = None,
     ) -> CommandResult:
-        try:
-            proc = subprocess.run(
-                list(args),
-                cwd=str(cwd) if cwd is not None else None,
-                env=dict(env) if env is not None else None,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-            return CommandResult(
-                returncode=proc.returncode,
-                stdout=proc.stdout or "",
-                stderr=proc.stderr or "",
-            )
-        except FileNotFoundError as exc:
+        def missing(exc: FileNotFoundError) -> CommandResult:
             raise KaggleProviderError(
                 f"Kaggle CLI binary not found: {args[0] if args else 'kaggle'}",
                 failure_class=FailureClass.INFRA_TRANSIENT,
                 provider_signal="transient_kaggle_cli_missing",
             ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raw_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            raw_err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+
+        def timed_out(exc: subprocess.TimeoutExpired) -> CommandResult:
             raise KaggleProviderError(
                 f"Kaggle CLI command timed out after {timeout_sec}s: {' '.join(args)}",
                 failure_class=FailureClass.DEADLINE,
                 provider_signal="deadline_cli_timeout",
             ) from exc
+
+        runner = _BaseSubprocessCommandRunner(
+            merge_os_env=False, on_not_found=missing, on_timeout=timed_out,
+        )
+        return runner.run(args, env=env, input_text=input_text, cwd=cwd, timeout_sec=timeout_sec)
 
 
 def _read_kaggle_json(json_path: Path) -> dict[str, Any] | None:
@@ -495,29 +462,10 @@ class KaggleProvider:
         )
 
     def quote(self, spec: JobSpec, state: QuotaState, now: datetime | None = None) -> Quote | Reject:
-        ts = now or utc_now()
-        if self.name in state.circuit_broken:
-            return Reject(
-                provider=self.name,
-                pool=self.pool_name,
-                reason=RejectReason.COOLDOWN,
-                detail="provider circuit-broken after auth failure",
-            )
+        return evaluate_provider_quote(self, spec, state, now=now)
 
-        caps = self.capabilities()
-        slot = state.slots.get(self.name)
-        active_slots = slot.active if slot is not None else 0
-        slot_limit = slot.limit if slot is not None else caps.max_slots
-        if slot_limit <= 0 or active_slots >= slot_limit:
-            return Reject(
-                provider=self.name,
-                pool=self.pool_name,
-                reason=RejectReason.NO_SLOT,
-                detail=f"slots full ({active_slots}/{slot_limit})",
-            )
-
-        sku = caps.skus[0]
-        return self._evaluate_sku(sku, spec, state, ts)
+    def quote_extra(self, sku: SkuSpec, spec: JobSpec) -> dict[str, Any]:
+        return {"gpu_count": KAGGLE_GPU_COUNT, "total_vram_gb": KAGGLE_TOTAL_VRAM_GB}
 
     def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
         creds = self._resolve_credentials()
@@ -994,155 +942,6 @@ class KaggleProvider:
                 )
             )
             tracked.reconciled = True
-
-    def _evaluate_sku(
-        self,
-        sku: SkuSpec,
-        spec: JobSpec,
-        state: QuotaState,
-        now: datetime,
-    ) -> Quote | Reject:
-        if not gpu_matches(spec.resources.gpu, sku.gpu):
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested gpu={spec.resources.gpu}, sku has {sku.gpu}",
-            )
-
-        if sku.gpus < spec.resources.gpus:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.UNSUPPORTED,
-                detail=f"requested {spec.resources.gpus} GPUs, sku has {sku.gpus}",
-            )
-
-        if sku.vram_gb < spec.resources.min_vram_gb:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.VRAM,
-                detail=f"sku vram {sku.vram_gb}GB < min_vram_gb {spec.resources.min_vram_gb}GB",
-            )
-
-        if sku.cpu_cores > 0 and spec.resources.cpu > sku.cpu_cores:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.INSUFFICIENT_CPU,
-                detail=f"sku cpu_cores {sku.cpu_cores} < requested cpu {spec.resources.cpu}",
-            )
-
-        if sku.mem_gb > 0 and spec.resources.mem_gb > sku.mem_gb:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.INSUFFICIENT_MEM,
-                detail=f"sku mem_gb {sku.mem_gb}GB < requested mem_gb {spec.resources.mem_gb}GB",
-            )
-
-        if not spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes * 0.8:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.RUNTIME_LIMIT,
-                detail=f"max_minutes {spec.max_minutes} > 80% of cap {sku.max_runtime_minutes}",
-            )
-        if spec.checkpointable and spec.max_minutes > sku.max_runtime_minutes:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.RUNTIME_LIMIT,
-                detail=f"max_minutes {spec.max_minutes} > cap {sku.max_runtime_minutes}",
-            )
-
-        cooldown = state.cooldowns.get((self.name, sku.sku))
-        if cooldown is not None and cooldown.until > now:
-            return Reject(
-                provider=self.name,
-                sku=sku.sku,
-                pool=sku.pool,
-                reason=RejectReason.COOLDOWN,
-                detail=f"cooldown until {cooldown.until.isoformat()} ({cooldown.reason})",
-            )
-
-        est_minutes = spec.est_minutes if spec.est_minutes is not None else spec.max_minutes
-        est_run_sec = max(1, int((est_minutes * 60) / max(sku.speed_factor, 0.05)))
-        est_start_sec = max(0, sku.setup_sec)
-        est_cost_units = ((est_run_sec + est_start_sec) / 3600.0) * sku.units_per_hour
-
-        pool = state.pools.get(sku.pool)
-        reasons: list[str] = []
-        est_cash_usd = 0.0
-
-        if pool is not None:
-            if pool.exhausted_until is not None and pool.exhausted_until > now:
-                return Reject(
-                    provider=self.name,
-                    sku=sku.sku,
-                    pool=sku.pool,
-                    reason=RejectReason.POOL_EMPTY,
-                    detail=f"pool exhausted until {pool.exhausted_until.isoformat()}",
-                )
-
-            if pool.unit != "none":
-                required_with_margin = est_cost_units * 1.2
-                if required_with_margin > 0 and pool.remaining <= required_with_margin:
-                    return Reject(
-                        provider=self.name,
-                        sku=sku.sku,
-                        pool=sku.pool,
-                        reason=RejectReason.POOL_EMPTY,
-                        detail=f"remaining {pool.remaining:.3f} {pool.unit} <= required {required_with_margin:.3f}",
-                    )
-
-            if pool.is_cash:
-                est_cash_usd = est_cost_units * pool.cash_equiv_rate
-                if est_cash_usd > spec.max_cash_usd:
-                    return Reject(
-                        provider=self.name,
-                        sku=sku.sku,
-                        pool=sku.pool,
-                        reason=RejectReason.CASH_CAP,
-                        detail=f"est_cash_usd {est_cash_usd:.2f} > max_cash_usd {spec.max_cash_usd:.2f}",
-                    )
-
-            shadow_rate, rate_reason = compute_shadow_rate(pool, now)
-            shadow_cost_usd = est_cost_units * shadow_rate
-            reasons.append(rate_reason)
-        else:
-            shadow_cost_usd = 0.0
-            reasons.append("untracked pool (shadow_cost=0)")
-
-        alpha = _URGENCY_ALPHA[spec.urgency]
-        score = shadow_cost_usd + alpha * (est_start_sec + est_run_sec)
-        reasons.append(f"est_total_sec={est_start_sec + est_run_sec}")
-
-        return Quote(
-            provider=self.name,
-            sku=sku.sku,
-            pool=sku.pool,
-            est_cost_units=est_cost_units,
-            shadow_cost_usd=shadow_cost_usd,
-            est_cash_usd=est_cash_usd,
-            est_start_sec=est_start_sec,
-            est_run_sec=est_run_sec,
-            score=score,
-            vram_gb=sku.vram_gb,
-            reasons=reasons,
-            extra={
-                "gpu_count": KAGGLE_GPU_COUNT,
-                "total_vram_gb": KAGGLE_TOTAL_VRAM_GB,
-            },
-        )
 
     @staticmethod
     def _resolve_code_root(spec: JobSpec) -> Path:
