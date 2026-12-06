@@ -73,7 +73,8 @@ GCP_VM_DEFAULT_UNITS_PER_HOUR = 0.71
 GCP_VM_DEFAULT_SETUP_SEC = 75
 GCP_VM_DEFAULT_MAX_RUNTIME_MINUTES = 1440
 GCP_VM_DEFAULT_MAX_SLOTS = 1
-GCP_VM_DEFAULT_SSH_READY_TIMEOUT_SEC = 120.0
+GCP_VM_DEFAULT_SSH_READY_TIMEOUT_SEC = 240.0
+GCP_VM_DEFAULT_CREATE_TIMEOUT_SEC = 600.0
 GCP_VM_DEFAULT_SSH_POLL_INTERVAL_SEC = 2.0
 GCP_VM_REMOTE_RUNS_ROOT = "/tmp/gpupie_runs"
 
@@ -1780,7 +1781,10 @@ class GcpVmProvider:
         while queue:
             zone = queue.pop(0)
             tried_zones.add(zone)
-            create_res = self._run_cmd(self._build_create_cmd(zone), timeout_sec=300.0)
+            create_res = self._run_cmd(
+                self._build_create_cmd(zone),
+                timeout_sec=GCP_VM_DEFAULT_CREATE_TIMEOUT_SEC,
+            )
             if create_res.returncode == 0:
                 self.zone = zone
                 self._wait_for_ssh_ready(stop_on_timeout=True)
