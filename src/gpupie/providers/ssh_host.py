@@ -1,170 +1,34 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
-import re
 import shlex
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from gpupie.providers._shared.quoting import evaluate_provider_quote
-from gpupie.providers._shared.staging import safe_extract_tar_gz, StagingSpec
 from gpupie.models import (
-    AttemptState,
-    AttemptStatus,
-    FailureClass,
-    Handle,
-    JobSpec,
-    Lease,
-    ProviderCaps,
-    QuotaState,
-    Quote,
-    Reject,
-    SkuSpec,
-    StoreURI,
-    UsageEvent,
-    utc_now,
+    AttemptState, AttemptStatus, FailureClass, Handle, JobSpec, Lease,
+    ProviderCaps, QuotaState, Quote, Reject, SkuSpec, StoreURI, UsageEvent, utc_now,
 )
-from gpupie.providers.gcp_vm import CommandResult, CommandRunner, SubprocessCommandRunner
-from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
+from gpupie.providers._shared import ssh_runtime
+from gpupie.providers._shared.command import CommandResult, CommandRunner, SubprocessCommandRunner
+from gpupie.providers._shared.quoting import evaluate_provider_quote
+from gpupie.providers._shared.ssh_runtime import (
+    _REMOTE_BOOTSTRAP_PY, _REMOTE_HOST_POLL_PY as _REMOTE_POLL_PY, _REMOTE_REAP_PY, TrackedSshRun,
+)
+from gpupie.telemetry import parse_colab_telemetry
 
 _AUTH_MARKERS = (
-    "permission denied",
-    "publickey",
-    "authentication failed",
-    "host key verification failed",
-    "too many authentication failures",
+    "permission denied", "publickey", "authentication failed",
+    "host key verification failed", "too many authentication failures",
 )
-
-_REMOTE_BOOTSTRAP_PY = """
-import base64, io, json, os, pathlib, subprocess, sys, tarfile
-
-payload = json.load(sys.stdin)
-run_dir = pathlib.Path(payload["run_dir"]).resolve()
-code_dir = run_dir / "code"
-for directory in (run_dir, code_dir, run_dir / "in", run_dir / "outputs", run_dir / "ckpt"):
-    directory.mkdir(parents=True, exist_ok=True)
-bundle = payload.get("code_bundle_b64")
-if bundle:
-    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(bundle)), mode="r:gz") as archive:
-        for member in archive.getmembers():
-            name = member.name.replace("\\\\", "/")
-            rel = pathlib.PurePosixPath(name)
-            if rel.is_absolute() or ".." in rel.parts or member.issym() or member.islnk():
-                continue
-            target = (code_dir / rel).resolve()
-            if not target.is_relative_to(code_dir):
-                continue
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                source = archive.extractfile(member)
-                if source is not None:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(source.read())
-                    target.chmod(member.mode & 0o777)
-if payload.get("rclone_conf_b64"):
-    config = run_dir / ".rclone.conf"
-    with os.fdopen(os.open(config, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as stream:
-        os.chmod(config, 0o600)
-        stream.write(base64.b64decode(payload["rclone_conf_b64"]))
-script = run_dir / "launch.sh"
-script.write_text(payload["script_body"], encoding="utf-8")
-script.chmod(0o700)
-(run_dir / ".gpupie_telemetry.json").write_text("{}", encoding="utf-8")
-proc = subprocess.Popen(
-    ["bash", str(script)],
-    cwd=str(code_dir if bundle else run_dir),
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-)
-(run_dir / ".pid").write_text(str(proc.pid), encoding="utf-8")
-print(json.dumps({"pid": proc.pid}))
-""".strip()
-
-_REMOTE_POLL_PY = """
-import json, os, pathlib, sys
-
-run_dir = pathlib.Path(sys.argv[1])
-tail = int(sys.argv[2])
-rc = None
-try:
-    value = json.loads((run_dir / "rc.json").read_text())["exit_code"]
-    if isinstance(value, int) and not isinstance(value, bool):
-        rc = value
-except (OSError, ValueError, KeyError, TypeError):
-    pass
-if rc is None:
-    try:
-        rc = int((run_dir / ".exit_code").read_text().strip())
-    except (OSError, ValueError):
-        pass
-alive = False
-try:
-    pid = int((run_dir / ".pid").read_text().strip())
-    if pid > 1:
-        try:
-            os.kill(pid, 0)
-            alive = True
-        except PermissionError:
-            alive = True
-except (OSError, ValueError):
-    pass
-telemetry = {}
-try:
-    telemetry = json.loads((run_dir / ".gpupie_telemetry.json").read_text())
-except (OSError, ValueError):
-    pass
-log_tail = ""
-try:
-    lines = (run_dir / "run.log").read_text(encoding="utf-8", errors="replace").splitlines()
-    log_tail = "\\n".join(lines[-tail:] if tail > 0 else lines)
-except OSError:
-    pass
-print(json.dumps({"exit_code": rc, "alive": alive, "telemetry": telemetry, "log_tail": log_tail}))
-""".strip()
-
-_REMOTE_REAP_PY = """
-import json, os, pathlib, signal, sys, time
-
-root = pathlib.Path(sys.argv[1])
-active = {pathlib.Path(path).resolve() for path in json.loads(sys.argv[2])}
-host = sys.argv[3]
-reaped = []
-for pid_path in sorted(root.glob("*/*/.pid")):
-    run_dir = pid_path.parent
-    if run_dir.resolve() in active or (run_dir / "rc.json").exists() or (run_dir / ".exit_code").exists():
-        continue
-    try:
-        pid = int(pid_path.read_text().strip())
-        if pid <= 1:
-            continue
-        os.kill(pid, 0)
-        os.killpg(pid, signal.SIGTERM)
-    except (OSError, ValueError):
-        continue
-    time.sleep(1)
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    reaped.append(f"{host}:{run_dir.parent.name}:{run_dir.name}")
-print(json.dumps(reaped))
-""".strip()
 
 
 class SshHostProviderError(RuntimeError):
     def __init__(
-        self,
-        message: str,
-        *,
-        failure_class: FailureClass = FailureClass.INFRA_TRANSIENT,
+        self, message: str, *, failure_class: FailureClass = FailureClass.INFRA_TRANSIENT,
         provider_signal: str = "transient_ssh_error",
     ) -> None:
         super().__init__(message)
@@ -197,38 +61,19 @@ def _check_ssh_result(res: CommandResult) -> None:
     raise error(f"ssh failed: {detail}", provider_signal=signal)
 
 
-@dataclass
-class _TrackedSshRun:
-    run_dir: str
-    pid: int
-    active: bool = True
-    log_tail: str = ""
-
-
 class SshHostProvider:
     name = "ssh_host"
 
     def __init__(
-        self,
-        host: str | None = None,
-        port: int | None = None,
-        pool_name: str | None = None,
-        sku_name: str | None = None,
-        gpu: str | None = None,
-        vram_gb: int | None = None,
-        gpus: int = 1,
-        cpu_cores: float | None = None,
-        mem_gb: float | None = None,
-        max_slots: int | None = None,
-        units_per_hour: float = 0.0,
-        setup_sec: int = 5,
-        speed_factor: float = 0.8,
-        max_runtime_minutes: int = 1440,
-        remote_runs_root: str = "/tmp/gpupie_runs",
-        remote_path_prefix: str | None = None,
-        rclone_config_path: str | Path | None = None,
-        ssh_bin: str = "ssh",
-        runner: CommandRunner | Callable[..., CommandResult] | None = None,
+        self, host: str | None = None, port: int | None = None,
+        pool_name: str | None = None, sku_name: str | None = None,
+        gpu: str | None = None, vram_gb: int | None = None, gpus: int = 1,
+        cpu_cores: float | None = None, mem_gb: float | None = None,
+        max_slots: int | None = None, units_per_hour: float = 0.0,
+        setup_sec: int = 5, speed_factor: float = 0.8,
+        max_runtime_minutes: int = 1440, remote_runs_root: str = "/tmp/gpupie_runs",
+        remote_path_prefix: str | None = None, rclone_config_path: str | Path | None = None,
+        ssh_bin: str = "ssh", runner: CommandRunner | Callable[..., CommandResult] | None = None,
     ) -> None:
         self.host = (host if host is not None else os.environ.get("GPUPIE_SSH_HOST", "")).strip()
         raw_port = port if port is not None else os.environ.get("GPUPIE_SSH_PORT", "").strip()
@@ -250,25 +95,16 @@ class SshHostProvider:
         self.speed_factor = speed_factor
         self.max_runtime_minutes = max_runtime_minutes
         self.remote_runs_root = remote_runs_root.rstrip("/") or "/"
-        self.remote_path_prefix = (
-            remote_path_prefix
-            if remote_path_prefix is not None
-            else os.environ.get("GPUPIE_SSH_PATH_PREFIX", "")
-        ).strip()
-        self.rclone_config_path = (
-            rclone_config_path if rclone_config_path is not None
-            else os.environ.get("GPUPIE_RCLONE_CONFIG") or os.environ.get("RCLONE_CONFIG")
-        )
+        self.remote_path_prefix = (remote_path_prefix if remote_path_prefix is not None else os.environ.get("GPUPIE_SSH_PATH_PREFIX", "")).strip()
+        self.rclone_config_path = rclone_config_path if rclone_config_path is not None else os.environ.get("GPUPIE_RCLONE_CONFIG") or os.environ.get("RCLONE_CONFIG")
         self.ssh_bin = ssh_bin
         self.runner = runner if runner is not None else SubprocessCommandRunner()
-        self._runs: dict[str, _TrackedSshRun] = {}
+        self._runs: dict[str, TrackedSshRun] = {}
         self._lock = threading.Lock()
 
     def _build_ssh_cmd(self, remote_command: str) -> list[str]:
         if not self.host:
-            raise SshInfraTransientError(
-                "GPUPIE_SSH_HOST is not configured", provider_signal="transient_ssh_host_missing"
-            )
+            raise SshInfraTransientError("GPUPIE_SSH_HOST is not configured", provider_signal="transient_ssh_host_missing")
         cmd = [
             self.ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -278,7 +114,7 @@ class SshHostProvider:
         return [*cmd, self.host, remote_command]
 
     def _run_ssh(
-        self, remote_command: str, *, input_text: str | None = None, timeout_sec: float = 30.0
+        self, remote_command: str, *, input_text: str | None = None, timeout_sec: float = 30.0,
     ) -> CommandResult:
         cmd = self._build_ssh_cmd(remote_command)
         if isinstance(self.runner, CommandRunner):
@@ -287,25 +123,14 @@ class SshHostProvider:
 
     def capabilities(self) -> ProviderCaps:
         return ProviderCaps(
-            provider=self.name,
-            trust_class="private",
-            max_slots=self.max_slots,
+            provider=self.name, trust_class="private", max_slots=self.max_slots,
             skus=[SkuSpec(
-                sku=self.sku_name,
-                pool=self.pool_name,
-                gpu=self.gpu,
-                vram_gb=self.vram_gb,
-                gpus=self.gpus,
-                cpu_cores=self.cpu_cores,
-                mem_gb=self.mem_gb,
-                max_runtime_minutes=self.max_runtime_minutes,
-                units_per_hour=self.units_per_hour,
-                setup_sec=self.setup_sec,
-                speed_factor=self.speed_factor,
+                sku=self.sku_name, pool=self.pool_name, gpu=self.gpu, vram_gb=self.vram_gb,
+                gpus=self.gpus, cpu_cores=self.cpu_cores, mem_gb=self.mem_gb,
+                max_runtime_minutes=self.max_runtime_minutes, units_per_hour=self.units_per_hour,
+                setup_sec=self.setup_sec, speed_factor=self.speed_factor,
                 extra={"host": self.host, "port": self.port},
-            )],
-            supports_checkpoint=True,
-            extra={"host": self.host, "port": self.port},
+            )], supports_checkpoint=True, extra={"host": self.host, "port": self.port},
         )
 
     def quote(self, spec: JobSpec, state: QuotaState, now: datetime | None = None) -> Quote | Reject:
@@ -314,65 +139,24 @@ class SshHostProvider:
     untracked_reason = "untracked free ssh pool (lambda=0)"
     include_est_total_reason = False
 
-    def quote_extra(self, sku: SkuSpec, spec: JobSpec) -> dict[str, Any]:
+    def quote_extra(self, sku: SkuSpec, spec: JobSpec) -> dict[str, object]:
         return {"host": self.host, "port": self.port}
 
     def launch(self, spec: JobSpec, lease: Lease | None = None) -> Handle:
         attempt = int(spec.extra.get("_attempt", 1))
-        safe_job = re.sub(r"[^A-Za-z0-9._-]+", "-", spec.job_id).strip("-.") or "job"
+        safe_job = ssh_runtime.safe_job_name(spec.job_id)
         run_dir = f"{self.remote_runs_root}/{safe_job}/attempt-{attempt}"
-        code_dir = f"{run_dir}/code"
-        rclone_path = f"{run_dir}/.rclone.conf"
-        staging = StagingSpec.from_job_spec(
-            spec, in_dir=f"{run_dir}/in", out_dir=f"{run_dir}/outputs",
-            ckpt_dir=f"{run_dir}/ckpt", code_dir=code_dir,
-            attempt=attempt, deadline=int(utc_now().timestamp()) + spec.max_minutes * 60,
-            provider_rclone_config_path=self.rclone_config_path,
-            rclone_remote_path=rclone_path, validate_names=True,
+        launch = ssh_runtime.build_launch(
+            spec, run_dir=run_dir, attempt=attempt,
+            deadline=int(utc_now().timestamp()) + spec.max_minutes * 60,
+            rclone_config_path=self.rclone_config_path, out_dir_name="outputs",
+            validate_names=True, path_prefix=self.remote_path_prefix,
         )
-        code_bundle_b64 = staging.code_bundle_b64
-        rclone_bytes = staging.rclone_bytes or b""
-        env_vars = staging.env_vars
-        exports = [f"export {key}={shlex.quote(value)}" for key, value in sorted(env_vars.items())]
-        if self.remote_path_prefix:
-            exports.append(f'export PATH={shlex.quote(self.remote_path_prefix)}:"${{PATH:-}}"')
-        if code_bundle_b64:
-            exports.append(f'export PYTHONPATH={shlex.quote(code_dir)}:"${{PYTHONPATH:-}}"')
-        wrapped = build_colab_telemetry_wrapper(
-            shlex.join(spec.entry),
-            telemetry_path=f"{run_dir}/.gpupie_telemetry.json",
-            log_path=f"{run_dir}/run.log",
-            rc_path=f"{run_dir}/.exit_code",
-            cleanup_path=rclone_path if rclone_bytes else None,
-        )
-        rc_tmp = shlex.quote(f"{run_dir}/rc.json.tmp")
-        script = "\n".join([
-            "set -u",
-            *exports,
-            f"cd {shlex.quote(code_dir if code_bundle_b64 else run_dir)}",
-            wrapped,
-            f"printf '{{\"exit_code\": %s}}\\n' \"$rc\" > {rc_tmp}",
-            f"mv {rc_tmp} {shlex.quote(f'{run_dir}/rc.json')}",
-            "",
-        ])
-        payload = {
-            "run_dir": run_dir,
-            "code_bundle_b64": code_bundle_b64,
-            "rclone_conf_b64": base64.b64encode(rclone_bytes).decode("ascii"),
-            "script_body": script,
-        }
-        res = self._run_ssh(
-            f"python3 -c {shlex.quote(_REMOTE_BOOTSTRAP_PY)}",
-            input_text=json.dumps(payload),
-            timeout_sec=120.0,
-        )
+        res = self._run_ssh(ssh_runtime.bootstrap_command(), input_text=json.dumps(launch.data), timeout_sec=120.0)
         _check_ssh_result(res)
-        try:
-            pid = json.loads(res.stdout)["pid"]
-            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-                raise ValueError("invalid pid")
-        except (ValueError, KeyError, TypeError) as exc:
-            raise SshInfraTransientError("Invalid SSH launch response") from exc
+        pid = ssh_runtime.parse_launch_pid(res.stdout, min_pid=2)
+        if pid is None:
+            raise SshInfraTransientError("Invalid SSH launch response")
         remote_id = f"{self.host}:{safe_job}:attempt-{attempt}"
         handle = Handle(
             provider=self.name, sku=self.sku_name, pool=self.pool_name,
@@ -381,11 +165,11 @@ class SshHostProvider:
                 "host": self.host, "port": self.port, "run_dir": run_dir, "pid": pid,
                 "out_dir": f"{run_dir}/outputs", "log_path": f"{run_dir}/run.log",
                 "pull_globs": list(spec.extra.get("pull_globs") or []),
-                "code_staged": bool(code_bundle_b64), "rclone_staged": bool(rclone_bytes),
+                "code_staged": launch.code_staged, "rclone_staged": launch.rclone_staged,
             },
         )
         with self._lock:
-            self._runs[remote_id] = _TrackedSshRun(run_dir=run_dir, pid=pid)
+            self._runs[remote_id] = TrackedSshRun(run_dir=run_dir, pid=pid)
         return handle
 
     def _resolve_run_dir(self, h: Handle) -> str:
@@ -397,45 +181,28 @@ class SshHostProvider:
 
     def poll(self, h: Handle) -> AttemptStatus:
         elapsed = max(0.0, (utc_now() - h.started_at).total_seconds())
-        command = f"python3 -c {shlex.quote(_REMOTE_POLL_PY)} {shlex.quote(self._resolve_run_dir(h))} 200"
         try:
-            res = self._run_ssh(command)
+            res = self._run_ssh(ssh_runtime.poll_command(self._resolve_run_dir(h), script=_REMOTE_POLL_PY))
             _check_ssh_result(res)
             payload = json.loads(res.stdout)
             if not isinstance(payload, dict):
                 raise ValueError("expected poll object")
         except SshHostProviderError as exc:
-            return AttemptStatus(
-                state=AttemptState.FAILED, provider_signal=exc.provider_signal,
-                elapsed_sec=elapsed, message=str(exc),
-            )
+            return AttemptStatus(state=AttemptState.FAILED, provider_signal=exc.provider_signal, elapsed_sec=elapsed, message=str(exc))
         except ValueError:
-            return AttemptStatus(
-                state=AttemptState.FAILED, provider_signal="transient_ssh_error",
-                elapsed_sec=elapsed, message="Invalid SSH poll response",
-            )
-        rc = payload.get("exit_code")
-        if not isinstance(rc, int) or isinstance(rc, bool):
-            rc = None
-        alive = bool(payload.get("alive"))
+            return AttemptStatus(state=AttemptState.FAILED, provider_signal="transient_ssh_error", elapsed_sec=elapsed, message="Invalid SSH poll response")
+        rc, alive, log_tail = ssh_runtime.poll_result(payload)
         with self._lock:
             tracked = self._runs.get(h.remote_id)
             if tracked is not None:
-                tracked.log_tail = str(payload.get("log_tail") or "")
+                tracked.log_tail = log_tail
                 tracked.active = rc is None and alive
         telemetry = parse_colab_telemetry(payload.get("telemetry"))
         if rc is not None:
-            return AttemptStatus(
-                state=AttemptState.SUCCEEDED if rc == 0 else AttemptState.FAILED,
-                exit_code=rc, elapsed_sec=elapsed, telemetry=telemetry,
-            )
+            return AttemptStatus(state=AttemptState.SUCCEEDED if rc == 0 else AttemptState.FAILED, exit_code=rc, elapsed_sec=elapsed, telemetry=telemetry)
         if alive:
             return AttemptStatus(state=AttemptState.RUNNING, elapsed_sec=elapsed, telemetry=telemetry)
-        return AttemptStatus(
-            state=AttemptState.FAILED, exit_code=1, provider_signal="preempted",
-            elapsed_sec=elapsed, telemetry=telemetry,
-            message="remote process exited without recording exit code",
-        )
+        return AttemptStatus(state=AttemptState.FAILED, exit_code=1, provider_signal="preempted", elapsed_sec=elapsed, telemetry=telemetry, message="remote process exited without recording exit code")
 
     def logs(self, h: Handle, tail: int = 200) -> str:
         with self._lock:
@@ -443,10 +210,8 @@ class SshHostProvider:
             active = tracked.active if tracked else False
             text = tracked.log_tail if tracked else ""
         if active or not text:
-            path = shlex.quote(f"{self._resolve_run_dir(h)}/run.log")
-            read_cmd = f"tail -n {int(tail)} {path}" if tail > 0 else f"cat {path}"
             try:
-                res = self._run_ssh(f"if [ -f {path} ]; then {read_cmd}; fi")
+                res = self._run_ssh(ssh_runtime.log_command(self._resolve_run_dir(h), tail))
                 if res.returncode == 0 and res.stdout:
                     text = res.stdout
                     with self._lock:
@@ -454,41 +219,20 @@ class SshHostProvider:
                             tracked.log_tail = text
             except SshHostProviderError:
                 pass
-        lines = text.splitlines()
-        return "\n".join(lines[-tail:] if tail > 0 else lines)
+        return ssh_runtime.tail_text(text, tail)
 
     def fetch_outputs(self, h: Handle, dest: StoreURI) -> list[str]:
         out_dir = shlex.quote(f"{self._resolve_run_dir(h)}/outputs")
-        res = self._run_ssh(
-            f"if [ -d {out_dir} ]; then tar -C {out_dir} -czf - . | base64; fi",
-            timeout_sec=120.0,
-        )
+        res = self._run_ssh(f"if [ -d {out_dir} ]; then tar -C {out_dir} -czf - . | base64; fi", timeout_sec=120.0)
         _check_ssh_result(res)
-        if not res.stdout.strip():
-            return []
-        raw = base64.b64decode(res.stdout)
-        dest_dir = Path(dest).expanduser().resolve()
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        pull_globs = h.extra.get("pull_globs") or []
-        return safe_extract_tar_gz(raw, dest_dir, pull_globs=pull_globs)
+        return ssh_runtime.fetch_tar_outputs(res, dest, h.extra.get("pull_globs") or [])
 
     def cancel(self, h: Handle) -> None:
         run_dir = self._resolve_run_dir(h)
         with self._lock:
             tracked = self._runs.get(h.remote_id)
             pid = tracked.pid if tracked else h.extra.get("pid")
-        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
-            load_pid = f"p={pid}"
-        else:
-            load_pid = f"p=$(cat {shlex.quote(f'{run_dir}/.pid')} 2>/dev/null)"
-        log_path = shlex.quote(f"{run_dir}/run.log")
-        command = (
-            f"{load_pid}; case $p in ''|*[!0-9]*) ;; *) "
-            'if [ "$p" -gt 1 ]; then kill -TERM -- -"$p" 2>/dev/null || true; '
-            'sleep 1; kill -KILL -- -"$p" 2>/dev/null || true; fi ;; esac; '
-            f"if [ -f {log_path} ]; then tail -n 200 {log_path}; fi"
-        )
-        res = self._run_ssh(f"bash -c {shlex.quote(command)}")
+        res = self._run_ssh(ssh_runtime.host_cancel_command(run_dir, pid))
         _check_ssh_result(res)
         with self._lock:
             if tracked is not None:
@@ -499,11 +243,7 @@ class SshHostProvider:
     def reap_orphans(self) -> list[str]:
         with self._lock:
             active = [run.run_dir for run in self._runs.values() if run.active]
-        command = shlex.join([
-            "python3", "-c", _REMOTE_REAP_PY, self.remote_runs_root,
-            json.dumps(active), self.host,
-        ])
-        res = self._run_ssh(command, timeout_sec=120.0)
+        res = self._run_ssh(ssh_runtime.reap_command(self.remote_runs_root, active, self.host), timeout_sec=120.0)
         _check_ssh_result(res)
         try:
             reaped = json.loads(res.stdout)

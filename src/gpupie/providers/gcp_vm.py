@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import base64
-import fnmatch
 import json
 import math
 import os
@@ -10,14 +8,16 @@ import shlex
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from gpupie.providers._shared.quoting import evaluate_provider_quote, gpu_matches
 from gpupie.providers._shared.command import CommandResult, CommandRunner, SubprocessCommandRunner
-from gpupie.providers._shared.staging import safe_rel_output_path as _safe_rel_output_path, StagingSpec
+from gpupie.providers._shared import ssh_runtime
+from gpupie.providers._shared.ssh_runtime import (
+    _REMOTE_BOOTSTRAP_PY, _REMOTE_POLL_PY, _REMOTE_FETCH_OUTPUTS_PY, TrackedSshRun,
+)
 from gpupie.models import (
     AttemptState,
     AttemptStatus,
@@ -34,7 +34,7 @@ from gpupie.models import (
     UsageEvent,
     utc_now,
 )
-from gpupie.telemetry import build_colab_telemetry_wrapper, parse_colab_telemetry
+from gpupie.telemetry import parse_colab_telemetry
 
 GCP_VM_DEFAULT_PROJECT = "my-gcp-project"
 GCP_VM_DEFAULT_ZONE = "us-central1-c"
@@ -134,141 +134,6 @@ _HINT_VALUES = re.compile(
     rf"(?:[\s,]+(?:(?:or|and)\s+)?{_ZONE_TOKEN})*)\)?\s+zone(?:s|\(s\))?\b",
     re.IGNORECASE,
 )
-
-_REMOTE_BOOTSTRAP_PY = """
-import base64, io, json, os, pathlib, subprocess, sys, tarfile
-
-def _safe_rel(raw):
-    cleaned = str(raw).strip().replace("\\\\", "/").lstrip("/")
-    if not cleaned:
-        return None
-    parts = pathlib.Path(cleaned).parts
-    if any(p in ("", ".", "..") for p in parts):
-        return None
-    return pathlib.Path(*parts).as_posix()
-
-payload = json.loads(sys.stdin.read())
-run_dir = pathlib.Path(payload["run_dir"]).resolve()
-code_dir = run_dir / "code"
-in_dir = run_dir / "in"
-out_dir = run_dir / "out"
-ckpt_dir = run_dir / "ckpt"
-for d in (run_dir, code_dir, in_dir, out_dir, ckpt_dir):
-    d.mkdir(parents=True, exist_ok=True)
-
-bundle_b64 = payload.get("code_bundle_b64") or ""
-if bundle_b64:
-    raw = base64.b64decode(bundle_b64.encode("ascii"))
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
-        for member in tf.getmembers():
-            rel = _safe_rel(member.name)
-            if not rel:
-                continue
-            target = (code_dir / rel).resolve()
-            try:
-                target.relative_to(code_dir)
-            except ValueError:
-                continue
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                src = tf.extractfile(member)
-                if src is not None:
-                    target.write_bytes(src.read())
-                    os.chmod(target, member.mode & 0o777)
-
-rclone_b64 = payload.get("rclone_conf_b64") or ""
-if rclone_b64:
-    rclone_path = pathlib.Path(payload["rclone_path"])
-    rclone_path.write_bytes(base64.b64decode(rclone_b64.encode("ascii")))
-    os.chmod(rclone_path, 0o600)
-
-launch_script = pathlib.Path(payload["launch_script_path"])
-launch_script.write_text(payload["script_body"], encoding="utf-8")
-os.chmod(launch_script, 0o700)
-
-proc = subprocess.Popen(
-    ["bash", str(launch_script)],
-    cwd=str(code_dir if bundle_b64 else run_dir),
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    start_new_session=True,
-)
-pathlib.Path(payload["pid_path"]).write_text(str(proc.pid), encoding="utf-8")
-print(json.dumps({"pid": proc.pid}))
-""".strip()
-
-_REMOTE_POLL_PY = """
-import json, os, pathlib, sys
-
-run_dir = pathlib.Path(sys.argv[1])
-tail_n = int(sys.argv[2])
-rc_path = run_dir / ".exit_code"
-pid_path = run_dir / ".pid"
-telemetry_path = run_dir / ".gpupie_telemetry.json"
-log_path = run_dir / "run.log"
-
-rc = None
-if rc_path.is_file():
-    raw_rc = rc_path.read_text(encoding="utf-8", errors="replace").strip()
-    if raw_rc.lstrip("-").isdigit():
-        rc = int(raw_rc)
-
-alive = False
-pid = None
-if pid_path.is_file():
-    raw_pid = pid_path.read_text(encoding="utf-8", errors="replace").strip()
-    if raw_pid.isdigit():
-        pid = int(raw_pid)
-        try:
-            os.kill(pid, 0)
-            alive = True
-        except OSError:
-            alive = False
-
-telemetry = {}
-if telemetry_path.is_file():
-    try:
-        telemetry = json.loads(telemetry_path.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
-        telemetry = {}
-
-log_tail = ""
-if log_path.is_file():
-    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    log_tail = "\\n".join(lines[-tail_n:]) if tail_n > 0 else "\\n".join(lines)
-
-print(json.dumps({
-    "exit_code": rc,
-    "alive": alive,
-    "pid": pid,
-    "telemetry": telemetry,
-    "log_tail": log_tail,
-}))
-""".strip()
-
-_REMOTE_FETCH_OUTPUTS_PY = """
-import base64, fnmatch, json, os, pathlib, sys
-
-out_root = pathlib.Path(sys.argv[1]).resolve()
-globs = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else []
-files = {}
-if out_root.is_dir():
-    for dp, dns, fns in os.walk(out_root):
-        dns.sort()
-        for fn in sorted(fns):
-            fp = pathlib.Path(dp) / fn
-            if fp.is_symlink() or not fp.is_file():
-                continue
-            rel = fp.relative_to(out_root).as_posix()
-            if globs and not any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fn, pat) for pat in globs):
-                continue
-            files[rel] = base64.b64encode(fp.read_bytes()).decode("ascii")
-print(json.dumps(files))
-""".strip()
-
 
 class GcpVmProviderError(RuntimeError):
     def __init__(
@@ -555,8 +420,7 @@ def fetch_gcp_billing_summary(
 
 
 def _sanitize_path_segment(raw: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(raw).strip()).strip("-.")
-    return cleaned or "job"
+    return ssh_runtime.safe_job_name(raw)
 
 
 
@@ -582,18 +446,6 @@ def _raise_for_gcloud_error(action: str, detail: str) -> None:
     if failure_class == FailureClass.INFRA_TRANSIENT:
         raise InfraTransientError(message, provider_signal=signal)
     raise GcpVmProviderError(message, failure_class=failure_class, provider_signal=signal)
-
-
-@dataclass
-class _TrackedVmRun:
-    handle: Handle
-    run_dir: str
-    pid: int | None = None
-    pull_globs: tuple[str, ...] = ()
-    log_tail: str = ""
-    active: bool = True
-    pending_auto_stop: bool = False
-    zone: str = ""
 
 
 class GcpVmProvider:
@@ -726,7 +578,7 @@ class GcpVmProvider:
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
         self._lock = threading.Lock()
-        self._runs: dict[str, _TrackedVmRun] = {}
+        self._runs: dict[str, TrackedSshRun] = {}
 
     def capabilities(self) -> ProviderCaps:
         sku = SkuSpec(
@@ -782,66 +634,16 @@ class GcpVmProvider:
 
         safe_job = _sanitize_path_segment(spec.job_id)
         run_dir = f"{self.remote_runs_root}/{safe_job}/attempt-{attempt}"
-        code_dir = f"{run_dir}/code"
-        in_dir = f"{run_dir}/in"
-        out_dir = f"{run_dir}/out"
-        ckpt_dir = f"{run_dir}/ckpt"
-        log_path = f"{run_dir}/run.log"
-        rc_path = f"{run_dir}/.exit_code"
-        telemetry_path = f"{run_dir}/.gpupie_telemetry.json"
-        pid_path = f"{run_dir}/.pid"
-        rclone_path = f"{run_dir}/.rclone.conf"
-        launch_script_path = f"{run_dir}/launch.sh"
-
-        deadline_ts = int(time.time() + max(1, int(spec.max_minutes)) * 60)
-        env_vars: dict[str, str] = {}
-        staging = StagingSpec.from_job_spec(
-            spec, in_dir=in_dir, out_dir=out_dir, ckpt_dir=ckpt_dir, code_dir=code_dir,
-            attempt=attempt, deadline=deadline_ts, provider_rclone_config_path=self.rclone_config_path,
-            rclone_remote_path=rclone_path,
+        launch = ssh_runtime.build_launch(
+            spec, run_dir=run_dir, attempt=attempt,
+            deadline=int(time.time() + max(1, int(spec.max_minutes)) * 60),
+            rclone_config_path=self.rclone_config_path, out_dir_name="out", gcp=True,
         )
-        env_vars = staging.env_vars
-        code_bundle_b64 = staging.code_bundle_b64
-        rclone_conf_b64 = staging.rclone_conf_b64
-
-        export_lines = [f"export {key}={shlex.quote(val)}" for key, val in sorted(env_vars.items())]
-        if code_bundle_b64:
-            export_lines.append(f'export PYTHONPATH={shlex.quote(code_dir)}:"${{PYTHONPATH:-}}"')
-        inner_cmd = shlex.join(list(spec.entry))
-        wrapped_cmd = build_colab_telemetry_wrapper(
-            inner_cmd,
-            telemetry_path=telemetry_path,
-            log_path=log_path,
-            rc_path=rc_path,
-            cleanup_path=rclone_path if rclone_conf_b64 else None,
-        )
-        script_body = "\n".join(
-            [
-                "#!/usr/bin/env bash",
-                "set -u",
-                *export_lines,
-                f"cd {shlex.quote(code_dir if code_bundle_b64 else run_dir)}",
-                wrapped_cmd,
-                "",
-            ]
-        )
-
-        payload = json.dumps(
-            {
-                "run_dir": run_dir,
-                "code_bundle_b64": code_bundle_b64,
-                "rclone_conf_b64": rclone_conf_b64,
-                "rclone_path": rclone_path,
-                "launch_script_path": launch_script_path,
-                "script_body": script_body,
-                "pid_path": pid_path,
-            },
-            separators=(",", ":"),
-        )
+        payload = json.dumps(launch.data, separators=(",", ":"))
 
         try:
             ssh_res = self._run_ssh(
-                f"python3 -c {shlex.quote(_REMOTE_BOOTSTRAP_PY)}",
+                ssh_runtime.bootstrap_command(),
                 input_text=payload,
                 timeout_sec=120.0,
             )
@@ -872,12 +674,12 @@ class GcpVmProvider:
                 "run_dir": run_dir,
                 "pid": pid,
                 "pull_globs": list(pull_globs),
-                "code_staged": bool(code_bundle_b64),
-                "rclone_staged": bool(rclone_conf_b64),
+                "code_staged": launch.code_staged,
+                "rclone_staged": launch.rclone_staged,
             },
         )
         with self._lock:
-            self._runs[remote_id] = _TrackedVmRun(
+            self._runs[remote_id] = TrackedSshRun(
                 handle=handle,
                 run_dir=run_dir,
                 pid=pid,
@@ -892,7 +694,7 @@ class GcpVmProvider:
         zone = self._resolve_zone(h)
         run_dir = self._resolve_run_dir(h)
         elapsed_sec = max(0.0, (utc_now() - h.started_at).total_seconds())
-        remote_cmd = f"python3 -c {shlex.quote(_REMOTE_POLL_PY)} {shlex.quote(run_dir)} 200"
+        remote_cmd = ssh_runtime.poll_command(run_dir)
         res = self._run_ssh(remote_cmd, timeout_sec=30.0, zone=zone)
         if res.returncode != 0:
             vm_status = self._describe_vm_status_safe(zone=zone)
@@ -926,17 +728,15 @@ class GcpVmProvider:
             )
 
         payload = self._parse_json_object(res.stdout)
-        raw_rc = payload.get("exit_code")
-        alive = bool(payload.get("alive"))
+        raw_rc, alive, log_tail = ssh_runtime.poll_result(payload)
         telemetry = parse_colab_telemetry(payload.get("telemetry"))
-        log_tail = str(payload.get("log_tail") or "")
 
         with self._lock:
             tracked = self._runs.get(h.remote_id)
             if tracked is not None and log_tail:
                 tracked.log_tail = log_tail
 
-        if isinstance(raw_rc, int) and not isinstance(raw_rc, bool):
+        if raw_rc is not None:
             if raw_rc == 0:
                 with self._lock:
                     tracked = self._runs.get(h.remote_id)
@@ -994,13 +794,7 @@ class GcpVmProvider:
 
         text = cached
         if is_active:
-            run_dir = self._resolve_run_dir(h)
-            log_path = f"{run_dir}/run.log"
-            cmd = (
-                f"if [ -f {shlex.quote(log_path)} ]; then tail -n {int(tail)} {shlex.quote(log_path)}; fi"
-                if tail > 0
-                else f"if [ -f {shlex.quote(log_path)} ]; then cat {shlex.quote(log_path)}; fi"
-            )
+            cmd = ssh_runtime.log_command(self._resolve_run_dir(h), tail)
             res = self._run_ssh(cmd, timeout_sec=30.0, zone=self._resolve_zone(h))
             if res.returncode == 0 and res.stdout:
                 text = res.stdout
@@ -1009,10 +803,7 @@ class GcpVmProvider:
                     if tracked is not None:
                         tracked.log_tail = text
 
-        if not text:
-            return ""
-        lines = text.splitlines()
-        return "\n".join(lines[-tail:]) if tail > 0 else "\n".join(lines)
+        return ssh_runtime.tail_text(text, tail)
 
     def fetch_outputs(self, h: Handle, dest: StoreURI) -> list[str]:
         zone = self._resolve_zone(h)
@@ -1026,11 +817,7 @@ class GcpVmProvider:
                 else [str(g).strip() for g in (h.extra.get("pull_globs") or []) if str(g).strip()]
             )
 
-        dest_dir = Path(dest).expanduser()
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_resolved = dest_dir.resolve()
-        written: list[str] = []
-
+        Path(dest).expanduser().mkdir(parents=True, exist_ok=True)
         try:
             remote_cmd = (
                 f"python3 -c {shlex.quote(_REMOTE_FETCH_OUTPUTS_PY)} "
@@ -1041,32 +828,7 @@ class GcpVmProvider:
                 detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
                 _raise_for_gcloud_error("ssh fetch_outputs", detail)
 
-            files_map = self._parse_json_object(res.stdout)
-            for raw_rel in sorted(files_map):
-                b64_val = files_map[raw_rel]
-                if not isinstance(b64_val, str):
-                    continue
-                safe_rel = _safe_rel_output_path(str(raw_rel))
-                if not safe_rel:
-                    continue
-                if pull_globs and not any(
-                    fnmatch.fnmatch(safe_rel, pat) or fnmatch.fnmatch(Path(safe_rel).name, pat)
-                    for pat in pull_globs
-                ):
-                    continue
-                target = (dest_resolved / safe_rel).resolve()
-                try:
-                    target.relative_to(dest_resolved)
-                except ValueError:
-                    continue
-                try:
-                    content = base64.b64decode(b64_val.encode("ascii"), validate=True)
-                except Exception:
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content)
-                written.append(safe_rel)
-            return written
+            return ssh_runtime.fetch_file_outputs(self._parse_json_object(res.stdout), dest, pull_globs)
         finally:
             with self._lock:
                 tracked = self._runs.get(h.remote_id)
@@ -1082,25 +844,7 @@ class GcpVmProvider:
             tracked = self._runs.get(h.remote_id)
             pid = tracked.pid if tracked is not None else h.extra.get("pid")
 
-        log_path = f"{run_dir}/run.log"
-        pid_path = f"{run_dir}/.pid"
-        kill_parts: list[str] = []
-        if isinstance(pid, int) and pid > 0:
-            kill_parts.append(
-                f"kill -TERM -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null || true; "
-                f"sleep 1; kill -KILL -{pid} 2>/dev/null || kill -KILL {pid} 2>/dev/null || true"
-            )
-        else:
-            kill_parts.append(
-                f"if [ -f {shlex.quote(pid_path)} ]; then "
-                f"p=$(cat {shlex.quote(pid_path)}); "
-                f"kill -TERM -$p 2>/dev/null || kill -TERM $p 2>/dev/null || true; "
-                f"sleep 1; kill -KILL -$p 2>/dev/null || kill -KILL $p 2>/dev/null || true; fi"
-            )
-        kill_parts.append(
-            f"if [ -f {shlex.quote(log_path)} ]; then tail -n 200 {shlex.quote(log_path)}; fi"
-        )
-        res = self._run_ssh("; ".join(kill_parts), timeout_sec=30.0, zone=zone)
+        res = self._run_ssh(ssh_runtime.gcp_cancel_command(run_dir, pid), timeout_sec=30.0, zone=zone)
 
         with self._lock:
             tracked = self._runs.get(h.remote_id)
@@ -1563,25 +1307,8 @@ class GcpVmProvider:
 
     @staticmethod
     def _parse_json_object(stdout: str) -> dict[str, Any]:
-        text = stdout.strip()
-        if not text:
-            return {}
-        for candidate in (text, *(reversed(text.splitlines()))):
-            stripped = candidate.strip()
-            if not stripped.startswith("{"):
-                continue
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(parsed, dict):
-                return parsed
-        return {}
+        return ssh_runtime.parse_json_object(stdout)
 
     @classmethod
     def _parse_launch_pid(cls, stdout: str) -> int | None:
-        payload = cls._parse_json_object(stdout)
-        pid = payload.get("pid")
-        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-            return pid
-        return None
+        return ssh_runtime.parse_launch_pid(stdout, min_pid=1)
