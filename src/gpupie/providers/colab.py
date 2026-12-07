@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import logging
 import os
 import socket
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -46,6 +50,9 @@ DEFAULT_ADC_PATH = os.environ.get(
     "GOOGLE_APPLICATION_CREDENTIALS",
     os.path.expanduser("~/.config/gcloud/application_default_credentials.json"),
 )
+DEFAULT_TOKEN_CACHE_PATH = os.path.expanduser("~/.cache/gpupie/colab_access_token.json")
+TOKEN_CACHE_ENV_VAR = "GPUPIE_COLAB_TOKEN_CACHE"
+TOKEN_EXPIRY_MARGIN_SEC = 120
 DEFAULT_RPC_TIMEOUT_SEC = int(os.environ.get("COLAB_MCP_TIMEOUT", "150"))
 DEFAULT_POOL_NAME = "colab-cu"
 DEFAULT_GRANTED_CU = 500.0
@@ -328,6 +335,62 @@ def _parse_iso_timestamp(value: Any) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
+def _token_cache_key(client_id: str, refresh_token: str) -> str:
+    digest = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()[:16]
+    return f"{client_id}:{digest}"
+
+
+@contextmanager
+def _locked_token_cache(cache_path: Path):
+    cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock_path = cache_path.with_name(f"{cache_path.name}.lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _read_token_cache_entries(cache_path: Path) -> dict[str, dict[str, Any]]:
+    if not cache_path.exists():
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    tokens = raw.get("tokens")
+    if not isinstance(tokens, dict):
+        return {}
+    return {
+        str(key): dict(val)
+        for key, val in tokens.items()
+        if isinstance(key, str) and isinstance(val, dict)
+    }
+
+
+def _write_token_cache_entries(cache_path: Path, entries: dict[str, dict[str, Any]]) -> None:
+    cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = json.dumps({"tokens": entries}, indent=2, sort_keys=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{cache_path.name}.", suffix=".tmp", dir=str(cache_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, cache_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 class ColabTokenManager:
     def __init__(
         self,
@@ -336,13 +399,24 @@ class ColabTokenManager:
         quota_project: str | None = None,
         urlopen: Callable[..., Any] = urllib.request.urlopen,
         clock: Callable[[], float] = time.time,
+        cache_path: str | Path | None = None,
     ) -> None:
         self.adc_path = Path(adc_path).expanduser()
         self._access_token: str | None = None
         self._expires_at: float = 0.0
+        self._cache_key: str | None = None
         self._quota_project: str = quota_project if quota_project is not None else DEFAULT_QUOTA_PROJECT
         self._urlopen = urlopen
         self._clock = clock
+        self._cache_path_override: Path | None = Path(cache_path).expanduser() if cache_path is not None else None
+
+    def _resolve_cache_path(self) -> Path:
+        if self._cache_path_override is not None:
+            return self._cache_path_override
+        env_path = os.environ.get(TOKEN_CACHE_ENV_VAR, "").strip()
+        if env_path:
+            return Path(env_path).expanduser()
+        return Path(DEFAULT_TOKEN_CACHE_PATH).expanduser()
 
     def _load_adc(self) -> dict[str, Any]:
         if not self.adc_path.exists():
@@ -362,36 +436,95 @@ class ColabTokenManager:
 
     def get_credentials(self, *, force_refresh: bool = False) -> tuple[str, str]:
         now = self._clock()
-        if not force_refresh and self._access_token and now < self._expires_at - 300:
+        adc = self._load_adc()
+        client_id = str(adc["client_id"])
+        refresh_token = str(adc["refresh_token"])
+        cache_key = _token_cache_key(client_id, refresh_token)
+
+        if (
+            not force_refresh
+            and self._access_token
+            and self._cache_key == cache_key
+            and now < self._expires_at
+        ):
             return self._access_token, self._quota_project
 
-        adc = self._load_adc()
-        payload = urllib.parse.urlencode(
-            {
-                "client_id": adc["client_id"],
-                "client_secret": adc["client_secret"],
-                "refresh_token": adc["refresh_token"],
-                "grant_type": "refresh_token",
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            TOKEN_URL,
-            data=payload,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
-        try:
-            with self._urlopen(req, timeout=30) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            raise ColabAuthError(f"Failed to refresh Colab OAuth token: {exc}") from exc
+        cache_path = self._resolve_cache_path()
+        with _locked_token_cache(cache_path):
+            now = self._clock()
+            entries = _read_token_cache_entries(cache_path)
+            if not force_refresh:
+                cached = entries.get(cache_key)
+                if isinstance(cached, dict):
+                    cached_token = cached.get("access_token")
+                    cached_expires_at = cached.get("expires_at")
+                    if (
+                        isinstance(cached_token, str)
+                        and cached_token
+                        and isinstance(cached_expires_at, (int, float))
+                        and not isinstance(cached_expires_at, bool)
+                        and now < float(cached_expires_at)
+                    ):
+                        self._access_token = cached_token
+                        self._expires_at = float(cached_expires_at)
+                        self._cache_key = cache_key
+                        return self._access_token, self._quota_project
 
-        token = body.get("access_token")
-        if not token:
-            raise ColabAuthError("OAuth token refresh response missing access_token")
-        self._access_token = str(token)
-        self._expires_at = now + int(body.get("expires_in", 3600))
-        return self._access_token, self._quota_project
+            payload = urllib.parse.urlencode(
+                {
+                    "client_id": client_id,
+                    "client_secret": adc["client_secret"],
+                    "refresh_token": refresh_token,
+                    "grant_type": "refresh_token",
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                TOKEN_URL,
+                data=payload,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                with self._urlopen(req, timeout=30) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                except Exception:
+                    err_body = str(exc)
+                if exc.code == 400 and "invalid_grant" in f"{exc} {err_body}".lower():
+                    self._access_token = None
+                    self._expires_at = 0.0
+                    self._cache_key = None
+                    if cache_key in entries:
+                        del entries[cache_key]
+                        _write_token_cache_entries(cache_path, entries)
+                    raise ColabAuthError(
+                        f"Colab OAuth refresh failed (400 invalid_grant): {err_body or exc}"
+                    ) from exc
+                raise ColabAuthError(
+                    f"Failed to refresh Colab OAuth token (HTTP {exc.code}): {err_body or exc}"
+                ) from exc
+            except Exception as exc:
+                raise ColabAuthError(f"Failed to refresh Colab OAuth token: {exc}") from exc
+
+            token = body.get("access_token")
+            if not token:
+                raise ColabAuthError("OAuth token refresh response missing access_token")
+            expires_in = 3600 if body.get("expires_in") is None else int(body["expires_in"])
+            expires_at = float(now + expires_in - TOKEN_EXPIRY_MARGIN_SEC)
+            self._access_token = str(token)
+            self._expires_at = expires_at
+            self._cache_key = cache_key
+            entries[cache_key] = {
+                "client_id": client_id,
+                "refresh_token_sha256": cache_key.split(":", 1)[1],
+                "access_token": self._access_token,
+                "expires_at": self._expires_at,
+                "updated_at": now,
+            }
+            _write_token_cache_entries(cache_path, entries)
+            return self._access_token, self._quota_project
 
 
 class ColabMCPClient:

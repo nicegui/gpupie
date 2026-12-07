@@ -494,7 +494,11 @@ def test_reconcile_usage_auth_and_schema_errors() -> None:
     assert schema_exc.value.failure_class == FailureClass.INFRA_TRANSIENT
 
 
-def test_mcp_client_oauth_refresh_quota_header_and_sse_response(tmp_path: Path) -> None:
+def test_mcp_client_oauth_refresh_quota_header_and_sse_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GPUPIE_COLAB_TOKEN_CACHE", str(tmp_path / "token_cache.json"))
     adc_file = tmp_path / "adc.json"
     adc_file.write_text(
         json.dumps(
