@@ -7,12 +7,19 @@ name = "gpupie"
 version = "0.1.0"
 description = "Quota-aware personal GPU batch job router with SQLite ledger, CLI, and non-blocking MCP server"
 readme = "README.md"
+license = "MIT"
+authors = [{ name = "nicegui" }]
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.0",
     "pyyaml>=6.0",
     "mcp>=1.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/nicegui/gpupie"
+Repository = "https://github.com/nicegui/gpupie"
+Issues = "https://github.com/nicegui/gpupie/issues"
 
 [project.optional-dependencies]
 dev = [
