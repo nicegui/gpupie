@@ -4,8 +4,13 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 from gpupie.cli import main as cli_main
 from gpupie.mcp_server import create_mcp_server
+from gpupie.models import JobSpec, Reject, RejectReason, ResourceReq
+from gpupie.providers import LocalProvider
+from gpupie.router import _build_recommended_action
 from gpupie.runtime import build_runtime
 
 
@@ -33,6 +38,7 @@ def test_cli_explain_quota_and_run_smoke(tmp_path: Path, capsys) -> None:
     assert rc_explain == 0
     explain_out = json.loads(capsys.readouterr().out)
     assert explain_out["selected"]["provider"] == "local"
+    assert "recommended_action" not in explain_out["extra"]
 
     out_dest = tmp_path / "cli-out"
     rc_run = cli_main(
@@ -63,6 +69,104 @@ def test_cli_explain_quota_and_run_smoke(tmp_path: Path, capsys) -> None:
     rc_logs = cli_main(["--db", str(db_path), "logs", job_id, "--tail", "50"])
     assert rc_logs == 0
     assert "cli-ok" in capsys.readouterr().out
+
+
+def test_cli_explain_table(tmp_path: Path, capsys, monkeypatch) -> None:
+    rt = build_runtime(
+        db_path=tmp_path / "table.db",
+        providers=[LocalProvider(runs_root=tmp_path / "runs", auto_detect=False, cpu_cores=4, mem_gb=16)],
+    )
+    monkeypatch.setattr("gpupie.cli.build_runtime", lambda **kwargs: rt)
+
+    assert cli_main(["explain", "--entry", "python train.py", "--table"]) == 0
+    output = capsys.readouterr().out
+    assert "Selected: provider=local" in output
+    assert "Quotes" in output
+    assert "local-cpu" in output
+    assert "local-default" in output
+    for column in ("vram_gb", "shadow_usd", "est_cash", "start_s", "run_s", "score"):
+        assert column in output
+    assert "Recommended Action" not in output
+
+
+@pytest.mark.parametrize("cpu,allow", [(8, ["local"]), (999, None)])
+def test_explain_no_selection_recommendation(tmp_path: Path, capsys, monkeypatch, cpu, allow) -> None:
+    rt = build_runtime(
+        db_path=tmp_path / "rejected.db",
+        providers=[LocalProvider(runs_root=tmp_path / "runs", auto_detect=False, cpu_cores=4, mem_gb=16)],
+    )
+    monkeypatch.setattr("gpupie.cli.build_runtime", lambda **kwargs: rt)
+    args = ["explain", "--entry", "python train.py", "--cpu", str(cpu)]
+    if allow is not None:
+        args.extend(["--allow", *allow])
+
+    assert cli_main(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["selected"] is None
+    action = payload["extra"]["recommended_action"]
+    assert action["summary"]
+    assert action["top_reasons"] == ["INSUFFICIENT_CPU"]
+    assert action["suggestions"]
+    assert "--cpu 4" in action["suggestions"][0]["detail"]
+    assert all(set(item) == {"kind", "detail", "flag_hint"} for item in action["suggestions"])
+
+    assert cli_main([*args, "--table"]) == 0
+    output = capsys.readouterr().out
+    assert "Selected: none" in output
+    assert "Rejects" in output
+    assert "INSUFFICIENT_CPU" in output
+    assert "Recommended Action" in output
+    assert action["summary"] in output
+    assert "--cpu" in output
+
+    _, tools = create_mcp_server(rt)
+    explained = tools.gpu_explain({
+        "entry": ["python", "train.py"], "resources": {"cpu": cpu}, "allow": allow,
+    })
+    assert explained["selected"] is None
+    assert explained["extra"]["recommended_action"] == action
+
+
+@pytest.mark.parametrize("reason,flag", [
+    (RejectReason.INSUFFICIENT_CPU, "--cpu"),
+    (RejectReason.INSUFFICIENT_MEM, "--mem-gb"),
+    (RejectReason.DISALLOWED, "--allow"),
+    (RejectReason.VRAM, "--min-vram-gb"),
+    (RejectReason.UNSUPPORTED, "--gpu"),
+    (RejectReason.TRUST, "--trust-class any"),
+    (RejectReason.POOL_EMPTY, "gpm quota"),
+    (RejectReason.CASH_CAP, "--max-cash-usd"),
+    (RejectReason.COOLDOWN, "gpm reap"),
+    (RejectReason.NO_SLOT, "gpm quota"),
+    (RejectReason.RUNTIME_LIMIT, "--max-minutes"),
+])
+def test_recommended_action_suggestions(reason: RejectReason, flag: str) -> None:
+    spec = JobSpec(entry=["python"], allow=["local"])
+    action = _build_recommended_action(spec, [Reject(provider="kaggle", reason=reason)])
+    assert action is not None
+    assert action["top_reasons"] == [reason.value]
+    assert flag in action["suggestions"][0]["flag_hint"]
+    assert "No provider selected" in action["summary"]
+    if reason == RejectReason.DISALLOWED:
+        assert "kaggle" in action["suggestions"][0]["detail"]
+
+
+def test_recommended_action_order_and_empty_rejects() -> None:
+    spec = JobSpec(entry=["python"], resources=ResourceReq(cpu=8), allow=["local"])
+    assert _build_recommended_action(spec, []) is None
+    rejects = [
+        Reject(provider="local", reason=RejectReason.INSUFFICIENT_CPU),
+        Reject(provider="kaggle", reason=RejectReason.DISALLOWED),
+        Reject(provider="gcp_vm", reason=RejectReason.DISALLOWED),
+        Reject(provider="local", reason=RejectReason.INSUFFICIENT_CPU),
+    ]
+    action = _build_recommended_action(spec, rejects)
+    assert action is not None
+    assert action["top_reasons"] == ["INSUFFICIENT_CPU", "DISALLOWED"]
+    assert len(action["suggestions"]) == 2
+    assert "--allow" in action["suggestions"][0]["detail"]
+    assert "kaggle, gcp_vm" in action["suggestions"][1]["detail"]
+    assert _build_recommended_action(spec, rejects) == action
 
 
 def test_mcp_tool_handlers_and_registration(tmp_path: Path) -> None:

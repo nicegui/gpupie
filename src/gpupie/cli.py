@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 
 from gpupie.mcp_server import GpupieMCPTools, run_mcp_server
-from gpupie.models import CodeRef, JobSpec, JobState, ResourceReq
+from gpupie.models import CodeRef, JobSpec, JobState, ResourceReq, RoutingPlan
 from gpupie.runtime import Runtime, build_runtime
 from gpupie.service import (
     DEFAULT_HOST,
@@ -290,6 +290,63 @@ def _format_spend_table(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_explain_table(plan: RoutingPlan) -> str:
+    selected = plan.selected
+    if selected is None:
+        lines = ["Selected: none"]
+    else:
+        lines = [
+            f"Selected: provider={selected.provider}  sku={selected.sku}  pool={selected.pool}  "
+            f"shadow_cost_usd=${selected.shadow_cost_usd:.4f}  est_start_sec={selected.est_start_sec}"
+        ]
+
+    def _append_table(title: str, headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> None:
+        widths = [len(header) for header in headers]
+        for row in rows:
+            for idx, cell in enumerate(row):
+                widths[idx] = max(widths[idx], len(cell))
+
+        def _fmt_row(values: tuple[str, ...]) -> str:
+            return "  ".join(val.ljust(widths[i]) for i, val in enumerate(values))
+
+        lines.extend([
+            "", title, _fmt_row(headers), "  ".join("-" * w for w in widths),
+            *(_fmt_row(row) for row in rows),
+        ])
+
+    if plan.quotes:
+        _append_table(
+            "Quotes",
+            ("provider", "sku", "pool", "vram_gb", "shadow_usd", "est_cash", "start_s", "run_s", "score"),
+            [
+                (
+                    quote.provider, quote.sku, quote.pool, str(quote.vram_gb),
+                    f"${quote.shadow_cost_usd:.4f}", f"${quote.est_cash_usd:.4f}",
+                    str(quote.est_start_sec), str(quote.est_run_sec), f"{quote.score:.4f}",
+                )
+                for quote in plan.quotes
+            ],
+        )
+    if plan.rejects:
+        _append_table(
+            "Rejects",
+            ("provider", "sku", "pool", "reason", "detail"),
+            [
+                (reject.provider, reject.sku or "-", reject.pool or "-", reject.reason.value, reject.detail)
+                for reject in plan.rejects
+            ],
+        )
+    action = plan.extra.get("recommended_action")
+    if action:
+        lines.extend(["", "Recommended Action", action["summary"]])
+        lines.append(f"Top reasons: {', '.join(action['top_reasons'])}")
+        lines.extend(
+            f"- {suggestion['detail']} (hint: {suggestion['flag_hint']})"
+            for suggestion in action["suggestions"]
+        )
+    return "\n".join(lines)
+
+
 def _format_sweep_list_table(sweeps: list[dict[str, Any]]) -> str:
     headers = ("sweep_id", "name", "status", "progress", "failed", "updated_at")
     rows: list[tuple[str, ...]] = [
@@ -355,6 +412,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_explain = sub.add_parser("explain")
     _add_spec_flags(p_explain)
+    p_explain.add_argument("--table", action="store_true")
 
     p_sweep = sub.add_parser("sweep")
     _add_spec_flags(p_sweep)
@@ -472,7 +530,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "explain":
         spec = _load_spec_from_args(args)
         plan = rt.router.explain(spec)
-        _print_json(plan.model_dump(mode="json"))
+        if args.table:
+            print(_format_explain_table(plan))
+        else:
+            _print_json(plan.model_dump(mode="json"))
         return 0
 
     if args.command == "sweep":

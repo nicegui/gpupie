@@ -25,6 +25,83 @@ from gpupie.telemetry_advisor import (
 )
 
 
+def _build_recommended_action(spec: JobSpec, rejects: list[Reject]) -> dict[str, Any] | None:
+    if not rejects:
+        return None
+
+    top_reasons = list(dict.fromkeys(reject.reason.value for reject in rejects))
+    cpu_detail = (
+        f"Lower the requested {spec.resources.cpu} CPU cores to fit a provider SKU "
+        "(e.g. --cpu 4 for 4-core SKUs such as kaggle/gcp_vm)."
+    )
+    if RejectReason.DISALLOWED in top_reasons:
+        cpu_detail += " Widen --allow to include providers with more CPU capacity."
+
+    actions = {
+        RejectReason.INSUFFICIENT_CPU: ("cpu", cpu_detail, "--cpu"),
+        RejectReason.INSUFFICIENT_MEM: (
+            "memory", "Lower --mem-gb to fit the available SKU memory.", "--mem-gb",
+        ),
+        RejectReason.VRAM: (
+            "gpu", "Lower --min-vram-gb or adjust --gpu to match an available SKU.",
+            "--min-vram-gb / --gpu",
+        ),
+        RejectReason.UNSUPPORTED: (
+            "gpu", "Lower --min-vram-gb or adjust --gpu to match an available SKU.",
+            "--min-vram-gb / --gpu",
+        ),
+        RejectReason.POOL_EMPTY: (
+            "quota", "Check pool availability with gpm quota.", "gpm quota",
+        ),
+        RejectReason.CASH_CAP: (
+            "cash", "Check gpm quota or raise --max-cash-usd to cover the estimated cost.",
+            "--max-cash-usd",
+        ),
+        RejectReason.COOLDOWN: (
+            "availability", "Wait for capacity or cooldown recovery; run gpm quota or gpm reap.",
+            "gpm quota / gpm reap",
+        ),
+        RejectReason.NO_SLOT: (
+            "availability", "Wait for capacity or cooldown recovery; run gpm quota or gpm reap.",
+            "gpm quota / gpm reap",
+        ),
+        RejectReason.RUNTIME_LIMIT: (
+            "runtime", "Lower --max-minutes to fit the provider runtime limit.", "--max-minutes",
+        ),
+    }
+    if spec.allow is not None:
+        blocked = list(dict.fromkeys(
+            reject.provider for reject in rejects
+            if reject.reason == RejectReason.DISALLOWED and reject.provider not in spec.allow
+        ))
+        if blocked:
+            actions[RejectReason.DISALLOWED] = (
+                "allow", f"Widen --allow to include blocked providers: {', '.join(blocked)}.", "--allow",
+            )
+    if spec.trust_class == "private":
+        actions[RejectReason.TRUST] = (
+            "trust", "Use --trust-class any if this job can run on untrusted providers.",
+            "--trust-class any",
+        )
+
+    suggestions: list[dict[str, str]] = []
+    seen_kinds: set[str] = set()
+    for reason in top_reasons:
+        action = actions.get(reason)
+        if action is None:
+            continue
+        kind, detail, flag_hint = action
+        if kind not in seen_kinds:
+            suggestions.append({"kind": kind, "detail": detail, "flag_hint": flag_hint})
+            seen_kinds.add(kind)
+
+    primary_fix = f"Try {suggestions[0]['flag_hint']}" if suggestions else "Review the rejection details"
+    return {
+        "summary": f"No provider selected ({', '.join(top_reasons)}). {primary_fix}.",
+        "top_reasons": top_reasons,
+        "suggestions": suggestions,
+    }
+
 
 class Router:
     def __init__(self, providers: list[Provider], ledger: Ledger) -> None:
@@ -154,6 +231,8 @@ class Router:
         filtered_quotes.sort(key=lambda q: (q.score, q.shadow_cost_usd, q.est_start_sec + q.est_run_sec, q.provider, q.sku))
 
         plan_extra: dict[str, Any] = {}
+        if not filtered_quotes and rejects:
+            plan_extra["recommended_action"] = _build_recommended_action(effective_spec, rejects)
         if telemetry_advice is not None:
             plan_extra["telemetry_advice"] = telemetry_advice.to_dict()
             if filtered_quotes:
