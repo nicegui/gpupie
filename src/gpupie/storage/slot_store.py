@@ -29,6 +29,8 @@ class SlotStore:
         attempt: int,
         handle_id: str,
         limit: int,
+        *,
+        require_existing: bool = False,
     ) -> bool:
         if limit <= 0:
             return False
@@ -49,6 +51,8 @@ class SlotStore:
                     (handle_id, now_iso, pid, now_iso, provider, job_id, attempt),
                 )
                 return True
+            if require_existing:
+                return False
             count_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM active_slots WHERE provider = ?",
                 (provider,),
@@ -153,7 +157,7 @@ class SlotStore:
                     conn.execute(
                         """
                         UPDATE jobs
-                        SET state = ?, result_json = COALESCE(result_json, ?), updated_at = ?
+                        SET state = ?, result_json = ?, updated_at = ?
                         WHERE job_id = ? AND state = ?
                         """,
                         (

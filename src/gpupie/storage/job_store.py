@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Callable
 
@@ -95,22 +96,23 @@ class JobStore:
         job_id: str,
         state: JobState,
         result: RunResult | None = None,
-    ) -> None:
-        ts = dt_to_iso(utc_now())
+        *,
+        expected_states: Sequence[JobState] | None = None,
+    ) -> bool:
+        query = """
+            UPDATE jobs SET state = ?, result_json = COALESCE(?, result_json), updated_at = ?
+            WHERE job_id = ?
+        """
+        params = [state.value, result.model_dump_json() if result is not None else None,
+                  dt_to_iso(utc_now()), job_id]
+        if expected_states is not None:
+            if not expected_states:
+                return False
+            placeholders = ", ".join("?" for _ in expected_states)
+            query += f" AND state IN ({placeholders})"
+            params.extend(expected.value for expected in expected_states)
         with self.db.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE jobs
-                SET state = ?, result_json = COALESCE(?, result_json), updated_at = ?
-                WHERE job_id = ?
-                """,
-                (
-                    state.value,
-                    result.model_dump_json() if result is not None else None,
-                    ts,
-                    job_id,
-                ),
-            )
+            return conn.execute(query, params).rowcount > 0
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self.db.transaction() as conn:

@@ -52,6 +52,7 @@ class AttemptState(StrEnum):
 
 
 class JobState(StrEnum):
+    PENDING = "pending"
     QUEUED = "queued"
     RUNNING = "running"
     OK = "ok"

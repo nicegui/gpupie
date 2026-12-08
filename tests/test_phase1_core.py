@@ -316,7 +316,7 @@ def test_runner_warm_lease_reuse_and_eviction_on_failure(tmp_path: Path) -> None
     assert provider.received_leases[3] is None
 
 
-def test_runner_releases_slot_strictly_before_fetch_outputs(tmp_path: Path) -> None:
+def test_runner_releases_slot_strictly_after_fetch_outputs(tmp_path: Path) -> None:
     ledger = Ledger(db_path=tmp_path / "order.db")
     ledger.upsert_pool(Pool(name="p", provider="prov", unit="none", granted=0.0))
 
@@ -349,8 +349,8 @@ def test_runner_releases_slot_strictly_before_fetch_outputs(tmp_path: Path) -> N
 
     res = runner.run(JobSpec(job_id="j-order", entry=["python", "a.py"]))
     assert res.status == "ok"
-    assert events == ["release_slot", "fetch_outputs"]
-    assert active_during_fetch == [0]
+    assert events == ["fetch_outputs", "release_slot"]
+    assert active_during_fetch == [1]
     assert res.outputs_uri is not None
     assert (Path(res.outputs_uri) / "COMMITTED").exists()
 

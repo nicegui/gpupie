@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
@@ -147,9 +148,10 @@ class Ledger:
         return self.quota.get_quota_state(slot_limits, now)
 
     def acquire_slot(
-        self, provider: str, job_id: str, attempt: int, handle_id: str, limit: int
+        self, provider: str, job_id: str, attempt: int, handle_id: str, limit: int,
+        *, require_existing: bool = False,
     ) -> bool:
-        return self.slots.acquire_slot(provider, job_id, attempt, handle_id, limit)
+        return self.slots.acquire_slot(provider, job_id, attempt, handle_id, limit, require_existing=require_existing)
 
     def heartbeat_slot(
         self,
@@ -178,8 +180,11 @@ class Ledger:
     def create_job(self, spec: JobSpec, state: JobState = JobState.QUEUED) -> None:
         return self.jobs.create_job(spec, state)
 
-    def update_job(self, job_id: str, state: JobState, result: RunResult | None = None) -> None:
-        return self.jobs.update_job(job_id, state, result)
+    def update_job(
+        self, job_id: str, state: JobState, result: RunResult | None = None,
+        *, expected_states: Sequence[JobState] | None = None,
+    ) -> bool:
+        return self.jobs.update_job(job_id, state, result, expected_states=expected_states)
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         return self.jobs.get_job(job_id)

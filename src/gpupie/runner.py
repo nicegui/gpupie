@@ -153,9 +153,9 @@ class JobRunner:
         if job is None:
             return False
         if job["state"] in (JobState.QUEUED, JobState.RUNNING):
-            self.ledger.update_job(job_id, JobState.CANCELLED, result=RunResult(
-                job_id=job_id, status="cancelled", attempts=self.ledger.get_attempts(job_id)))
-            return True
+            return self.ledger.update_job(job_id, JobState.CANCELLED, result=RunResult(
+                job_id=job_id, status="cancelled", attempts=self.ledger.get_attempts(job_id)),
+                expected_states=(JobState.QUEUED, JobState.RUNNING))
         return False
     def status_payload(self, job_id: str) -> dict[str, Any]:
         job = self.ledger.get_job(job_id)
@@ -197,8 +197,18 @@ class JobRunner:
         self, pending_timeout_sec: int = 300, heartbeat_timeout_sec: int = 600,
         check_pid: bool = True, now: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        reaped = self.ledger.reap_stale_slots(pending_timeout_sec=pending_timeout_sec,
-                                              heartbeat_timeout_sec=heartbeat_timeout_sec, check_pid=check_pid, now=now)
+        with self._lock:
+            reaped = self.ledger.reap_stale_slots(pending_timeout_sec=pending_timeout_sec,
+                                                  heartbeat_timeout_sec=heartbeat_timeout_sec, check_pid=check_pid, now=now)
+            local_handles = []
+            for slot in reaped:
+                active = self._active_handles.get(slot["job_id"])
+                if active and active[0] == slot["provider"] and active[1].attempt == slot["attempt"]:
+                    local_handles.append(self._active_handles.pop(slot["job_id"]))
+        for provider_name, handle in local_handles:
+            provider = self.router.get_provider(provider_name)
+            if provider is not None:
+                self._cancel_and_discard(provider, handle, None)
         for slot in reaped:
             provider_name = str(slot.get("provider") or "")
             provider = self.router.get_provider(provider_name)
@@ -246,6 +256,9 @@ class JobRunner:
                                             attempt_num, progress, cancel_event, now)
             if isinstance(outcome, RunResult):
                 return outcome
+            job = self.ledger.get_job(spec.job_id)
+            if job and job["state"] in (JobState.FAILED, JobState.CANCELLED):
+                return self._terminal_result(job)
             if not self._handle_attempt_failure(policy, outcome, quote, progress, now):
                 break
             delay = policy.transient_backoff_delay(self.transient_backoff_sec, outcome, attempt_num,
@@ -332,6 +345,13 @@ class JobRunner:
         )
         self.ledger.record_attempt(record)
         progress.attempts.append(record)
+    @staticmethod
+    def _terminal_result(job: dict[str, Any]) -> RunResult:
+        result = job["result"]
+        if result is not None and result.status == job["state"].value:
+            return result
+        return RunResult(job_id=job["job_id"], status=job["state"].value)
+
     def _commit_success(
         self, spec: JobSpec, quote: Quote, provider: Provider, handle: Handle, attempt_num: int,
         started_at: datetime, status: AttemptStatus, cost_units: float, progress: RunProgress, now: datetime | None,
@@ -345,17 +365,25 @@ class JobRunner:
         }, indent=2), encoding="utf-8")
         finished_at = now or utc_now()
         reusable = self.lease_pool.extract_reusable(provider, handle, spec, finished_at)
-        with self._lock:
-            self._active_handles.pop(spec.job_id, None)
-        if reusable is not None:
-            self.lease_pool.return_lease(provider, reusable, finished_at)
         self._record_attempt(spec, quote, attempt_num, started_at, progress, status, None,
                              cost_units, progress.last_log_tail, now)
         result = RunResult(
             job_id=spec.job_id, status="ok", attempts=progress.attempts, outputs_uri=str(dest_dir),
             artifacts=artifacts, metered=progress.metered, log_tail=progress.last_log_tail,
         )
-        self.ledger.update_job(spec.job_id, JobState.OK, result=result)
+        with self._lock:
+            updated = self.ledger.update_job(spec.job_id, JobState.OK, result=result,
+                                            expected_states=(JobState.RUNNING, JobState.QUEUED, JobState.PENDING))
+            active = self._active_handles.pop(spec.job_id, None)
+        if not updated:
+            if active is not None:
+                self._cancel_and_discard(provider, handle, reusable)
+            job = self.ledger.get_job(spec.job_id)
+            if job is None:
+                raise RuntimeError(f"Job {spec.job_id} disappeared during completion")
+            return self._terminal_result(job)
+        if reusable is not None:
+            self.lease_pool.return_lease(provider, reusable, finished_at)
         self._notify_completion(spec, result)
         return result
     def _execute_attempt(
@@ -366,12 +394,20 @@ class JobRunner:
         started_at = now or utc_now()
         handle: Handle | None = None
         borrowed = self.lease_pool.borrow(quote.provider, quote.sku, spec.env.env_hash, started_at)
-        slot_released = False
         try:
             handle = provider.launch(attempt_spec, lease=borrowed)
-            self.ledger.acquire_slot(quote.provider, spec.job_id, attempt_num, handle.remote_id, slot_limit)
             with self._lock:
-                self._active_handles[spec.job_id] = (quote.provider, handle)
+                confirmed = self.ledger.acquire_slot(quote.provider, spec.job_id, attempt_num, handle.remote_id,
+                                                     slot_limit, require_existing=True)
+                if confirmed:
+                    self._active_handles[spec.job_id] = (quote.provider, handle)
+            if not confirmed:
+                self._cancel_and_discard(provider, handle, borrowed)
+                progress.last_failure = FailureClass.INFRA_TRANSIENT
+                progress.last_log_tail = "slot lost before launch confirmation"
+                self._record_attempt(spec, quote, attempt_num, started_at, progress, None, progress.last_failure,
+                                     0.0, progress.last_log_tail, now)
+                return progress.last_failure
             status = self._poll_until_terminal(provider, handle, quote, spec, attempt_num, cancel_event)
             if status is None:
                 self.lease_pool.discard(provider, borrowed, handle)
@@ -382,8 +418,6 @@ class JobRunner:
                 sku_spec.units_per_hour if sku_spec is not None else 0.0,
                 sku_spec.setup_sec if sku_spec is not None else 0, progress, now)
             if status.state == AttemptState.SUCCEEDED and status.exit_code in (None, 0) and not status.provider_signal:
-                self.ledger.release_slot(quote.provider, spec.job_id, attempt_num)
-                slot_released = True
                 return self._commit_success(spec, quote, provider, handle, attempt_num, started_at, status, cost, progress, now)
             self._cancel_and_discard(provider, handle, borrowed)
             failure = FailurePolicy().classify_attempt(status, progress.last_log_tail)
@@ -399,8 +433,7 @@ class JobRunner:
             self._record_attempt(spec, quote, attempt_num, started_at, progress, None, failure, 0.0, str(exc), now)
             return failure
         finally:
-            if not slot_released:
-                self.ledger.release_slot(quote.provider, spec.job_id, attempt_num)
+            self.ledger.release_slot(quote.provider, spec.job_id, attempt_num)
             with self._lock:
                 self._active_handles.pop(spec.job_id, None)
     def _cancel_and_discard(self, provider: Provider, handle: Handle | None, lease: Lease | None) -> None:
