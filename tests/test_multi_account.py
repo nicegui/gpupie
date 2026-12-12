@@ -462,7 +462,8 @@ def test_account_commands_round_trip(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert not data["adc_exists"] and data["gcloud_config_dir"] == str(config)
     prefix = f"CLOUDSDK_CONFIG={shlex.quote(str(config))} gcloud"
     assert data["login_commands"] == [
-        f"{prefix} auth login", f"{prefix} auth application-default login",
+        f"{prefix} auth login",
+        f"{prefix} auth application-default login --scopes=https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/cloud-platform",
         f"{prefix} config set project proj-2", f"{prefix} auth application-default set-quota-project proj-2",
         f"{prefix} services enable colaboratory.googleapis.com --project proj-2",
     ]

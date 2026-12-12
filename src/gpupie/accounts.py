@@ -240,7 +240,10 @@ def init_google_account(
     os.chmod(config_dir, 0o700)
     adc_path = config_dir / "application_default_credentials.json"
     prefix = f"CLOUDSDK_CONFIG={shlex.quote(str(config_dir))} gcloud"
-    commands = [f"{prefix} auth login", f"{prefix} auth application-default login"]
+    adc_cmd = f"{prefix} auth application-default login"
+    if include_colab:
+        adc_cmd += " --scopes=https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/cloud-platform"
+    commands = [f"{prefix} auth login", adc_cmd]
     if project:
         quoted = shlex.quote(project)
         commands.extend([
