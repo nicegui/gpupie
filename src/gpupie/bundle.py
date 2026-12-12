@@ -340,7 +340,11 @@ def pack_workspace_bundle(
                     continue
                 rel = file_path.relative_to(pkg_path).as_posix()
                 arcname = f"{arc_prefix}/{rel}"
-                if normalized_globs and _matches_exclude_globs(arcname, filename, normalized_globs):
+                if (
+                    normalized_globs
+                    and suffix not in EXTRA_PACKAGE_PRESERVED_SUFFIXES
+                    and _matches_exclude_globs(arcname, filename, normalized_globs)
+                ):
                     continue
                 _collect_candidate_file(
                     file_path,

@@ -598,8 +598,9 @@ class KaggleProvider:
             env=cli_env,
             timeout_sec=self.cli_timeout_sec,
         )
-        if result.returncode != 0:
-            combined = f"{result.stdout}\n{result.stderr}".strip()
+        combined_push = f"{result.stdout}\n{result.stderr}".strip()
+        if result.returncode != 0 or "kernel push error" in combined_push.lower():
+            combined = combined_push
             failure_class, signal = _classify_cli_failure_signal(combined)
             if failure_class == FailureClass.AUTH:
                 raise KaggleAuthError(f"kaggle kernels push failed: {combined}", provider_signal=signal)
@@ -675,6 +676,13 @@ class KaggleProvider:
             )
 
         if result.returncode != 0:
+            lower_combined = combined.lower()
+            if elapsed < 20.0 and ("404" in lower_combined or "not found" in lower_combined):
+                return AttemptStatus(
+                    state=AttemptState.PENDING,
+                    elapsed_sec=elapsed,
+                    message=combined,
+                )
             failure_class, signal = _classify_cli_failure_signal(combined)
             self._record_cli_error_log(h, combined)
             self._mark_terminal(h, elapsed)

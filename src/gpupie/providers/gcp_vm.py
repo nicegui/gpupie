@@ -1279,10 +1279,11 @@ class GcpVmProvider:
             f"--zone={zone}",
             f"--source-snapshot={self.base_snapshot}",
             f"--machine-type={self.machine_type}",
-            f"--accelerator={self.accelerator_spec}",
             "--maintenance-policy=TERMINATE",
             f"--provisioning-model={self.provisioning_model}",
         ]
+        if self.gpus > 0 and self.accelerator_spec.strip():
+            cmd.append(f"--accelerator={self.accelerator_spec}")
         if self.provisioning_model == "SPOT":
             cmd.append("--instance-termination-action=STOP")
         cmd.extend(

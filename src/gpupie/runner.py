@@ -64,9 +64,26 @@ class JobRunner:
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_handles: dict[str, tuple[str, Handle]] = {}
         self._threads: dict[str, threading.Thread] = {}
-        self.lease_pool = LeasePool(default_lease_ttl_sec, self._lock)
+        self.lease_pool = LeasePool(default_lease_ttl_sec, self._lock, db=self.ledger.db)
         self._warm_leases = self.lease_pool._warm_leases
+        self._register_persisted_leases()
         self._alert_sent_at: dict[str, datetime] = {}
+
+    def _register_persisted_leases(self) -> None:
+        for lease in self.lease_pool.warm_leases(utc_now()):
+            provider = self.router.get_provider(lease.provider)
+            if provider is None:
+                continue
+            register_fn = getattr(provider, "register_lease", None)
+            if callable(register_fn):
+                try:
+                    register_fn(lease)
+                except Exception as exc:
+                    print(
+                        f"[gpupie:lease] register_lease failed for {lease.provider} {lease.lease_id}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
     def _notify_dedup(
         self, key: str, event: str, text: str, data: dict[str, Any] | None = None,
         *, window_sec: float = ALERT_DEDUP_WINDOW_SEC, now: datetime | None = None,

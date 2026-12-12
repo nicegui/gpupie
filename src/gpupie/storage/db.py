@@ -184,6 +184,18 @@ class Database:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS warm_leases (
+                    lease_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    sku TEXT NOT NULL,
+                    env_hash TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS warm_leases_provider_sku ON warm_leases (provider, sku);
             """
             )
             conn.execute("BEGIN IMMEDIATE;")

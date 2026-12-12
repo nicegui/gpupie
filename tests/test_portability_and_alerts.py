@@ -271,7 +271,8 @@ def test_build_bootstrap_wrapper_cmd_package_cache_marker_skips_reinstall(tmp_pa
 
     cfg1 = BootstrapConfig(packages=["scipy", "numpy"])
     cmd1 = build_bootstrap_wrapper_cmd([sys.executable, "-c", "print('run1')"], cfg1)
-    proc1 = subprocess.run(cmd1, env=env, capture_output=True, text=True, check=False)
+    assert cmd1[:2] == ["bash", "-lc"]
+    proc1 = subprocess.run(["bash", "-c", cmd1[2]], env=env, capture_output=True, text=True, check=False)
     assert proc1.returncode == 0
     assert "run1" in proc1.stdout
     lines_after_first = install_log.read_text(encoding="utf-8").strip().splitlines()
@@ -280,7 +281,8 @@ def test_build_bootstrap_wrapper_cmd_package_cache_marker_skips_reinstall(tmp_pa
 
     cfg2 = BootstrapConfig(packages=["numpy", "scipy"])
     cmd2 = build_bootstrap_wrapper_cmd([sys.executable, "-c", "print('run2')"], cfg2)
-    proc2 = subprocess.run(cmd2, env=env, capture_output=True, text=True, check=False)
+    assert cmd2[:2] == ["bash", "-lc"]
+    proc2 = subprocess.run(["bash", "-c", cmd2[2]], env=env, capture_output=True, text=True, check=False)
     assert proc2.returncode == 0
     assert "run2" in proc2.stdout
     lines_after_second = install_log.read_text(encoding="utf-8").strip().splitlines()
