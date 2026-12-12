@@ -90,6 +90,7 @@ class GpupieMCPTools:
     ) -> dict[str, Any]:
         summary = self.runtime.ledger.summarize_spend(
             provider=provider,
+            providers=self.runtime.router.resolve_provider_names(provider),
             pool=pool,
             since=since,
             until=until,

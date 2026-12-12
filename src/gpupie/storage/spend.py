@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -137,10 +138,12 @@ def _accumulate_pool_buckets(
     events: list[UsageEvent],
     provider_filter: str | None,
     pool_filter: str | None,
+    providers: Sequence[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
+    provider_set = set(providers or ([provider_filter] if provider_filter else []))
     pool_buckets: dict[str, dict[str, Any]] = {}
     for pool_name, pool_obj in all_pools.items():
-        if provider_filter is not None and pool_obj.provider != provider_filter:
+        if provider_set and pool_obj.provider not in provider_set:
             continue
         if pool_filter is not None and pool_name != pool_filter:
             continue
@@ -160,6 +163,8 @@ def _accumulate_pool_buckets(
         }
 
     for ev in events:
+        if provider_set and ev.provider not in provider_set:
+            continue
         bucket = pool_buckets.get(ev.pool)
         if bucket is None:
             known_pool = all_pools.get(ev.pool)
@@ -308,6 +313,7 @@ def aggregate_spend(
     events: list[UsageEvent],
     *,
     provider_filter: str | None = None,
+    providers: Sequence[str] | None = None,
     pool_filter: str | None = None,
     since_dt: datetime | None = None,
     until_dt: datetime | None = None,
@@ -317,13 +323,12 @@ def aggregate_spend(
     filtered_events = [
         event
         for event in events
-        if (provider_filter is None or event.provider == provider_filter)
-        and (pool_filter is None or event.pool == pool_filter)
+        if (pool_filter is None or event.pool == pool_filter)
         and (since_dt is None or event.recorded_at >= since_dt)
         and (until_dt is None or event.recorded_at <= until_dt)
     ]
     pool_buckets = _accumulate_pool_buckets(
-        all_pools, filtered_events, provider_filter, pool_filter
+        all_pools, filtered_events, provider_filter, pool_filter, providers
     )
     provider_buckets: dict[str, dict[str, Any]] = {}
     total_metered_by_unit: dict[str, float] = {}
@@ -484,6 +489,7 @@ class SpendStore:
         self,
         *,
         provider: str | None = None,
+        providers: Sequence[str] | None = None,
         pool: str | None = None,
         since: str | datetime | None = None,
         until: str | datetime | None = None,
@@ -509,7 +515,11 @@ class SpendStore:
 
             clauses: list[str] = []
             params: list[Any] = []
-            if provider_filter is not None:
+            if providers:
+                placeholders = ", ".join("?" for _ in providers)
+                clauses.append(f"provider IN ({placeholders})")
+                params.extend(providers)
+            elif provider_filter is not None:
                 clauses.append("provider = ?")
                 params.append(provider_filter)
             if pool_filter is not None:
@@ -532,6 +542,7 @@ class SpendStore:
             all_pools,
             events,
             provider_filter=provider_filter,
+            providers=providers,
             pool_filter=pool_filter,
             since_dt=since_dt,
             until_dt=until_dt,

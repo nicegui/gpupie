@@ -114,6 +114,7 @@ def _stage_input(src: Path, dst: Path, *, copy_inputs: bool = False) -> None:
 
 class LocalProvider:
     name = "local"
+    provider_type = "local"
 
     def __init__(
         self,

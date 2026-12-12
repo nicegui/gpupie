@@ -393,6 +393,10 @@ class ReapableSlotProvider(Protocol):
     def stop_reaped_slot(self, slot: Mapping[str, Any]) -> bool: ...
 
 
+def get_provider_type(provider: Any) -> str:
+    return getattr(provider, "provider_type", None) or getattr(provider, "name", "")
+
+
 @runtime_checkable
 class Provider(Protocol):
     name: str

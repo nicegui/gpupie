@@ -63,6 +63,7 @@ def _check_ssh_result(res: CommandResult) -> None:
 
 class SshHostProvider:
     name = "ssh_host"
+    provider_type = "ssh_host"
 
     def __init__(
         self, host: str | None = None, port: int | None = None,
@@ -74,7 +75,9 @@ class SshHostProvider:
         max_runtime_minutes: int = 1440, remote_runs_root: str = "/tmp/gpupie_runs",
         remote_path_prefix: str | None = None, rclone_config_path: str | Path | None = None,
         ssh_bin: str = "ssh", runner: CommandRunner | Callable[..., CommandResult] | None = None,
+        name: str = "ssh_host",
     ) -> None:
+        self.name = name
         self.host = (host if host is not None else os.environ.get("GPUPIE_SSH_HOST", "")).strip()
         raw_port = port if port is not None else os.environ.get("GPUPIE_SSH_PORT", "").strip()
         self.port = int(raw_port) if raw_port != "" else None
@@ -130,7 +133,12 @@ class SshHostProvider:
                 max_runtime_minutes=self.max_runtime_minutes, units_per_hour=self.units_per_hour,
                 setup_sec=self.setup_sec, speed_factor=self.speed_factor,
                 extra={"host": self.host, "port": self.port},
-            )], supports_checkpoint=True, extra={"host": self.host, "port": self.port},
+            )], supports_checkpoint=True,
+            extra={
+                **({"provider_type": self.provider_type} if self.name != self.provider_type else {}),
+                "host": self.host,
+                "port": self.port,
+            },
         )
 
     def quote(self, spec: JobSpec, state: QuotaState, now: datetime | None = None) -> Quote | Reject:

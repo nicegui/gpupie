@@ -180,8 +180,11 @@ def resolve_kaggle_credentials(
     kaggle_json_path: str | Path = DEFAULT_KAGGLE_JSON_PATH,
     env: Mapping[str, str] | None = None,
     default_username: str | None = None,
+    credentials_file_only: bool = False,
 ) -> KaggleCredentials | None:
     environ = env if env is not None else os.environ
+    if credentials_file_only:
+        environ = {}
     env_username = str(environ.get("KAGGLE_USERNAME", "")).strip()
     env_key = str(environ.get("KAGGLE_KEY", "")).strip()
     if env_username and env_key:
@@ -204,6 +207,8 @@ def resolve_kaggle_credentials(
             resolved_user = json_username or env_username or (default_username or "").strip() or "gpupie"
             return KaggleCredentials(username=resolved_user, api_token=json_token, source="kaggle_json")
 
+    if credentials_file_only:
+        return None
     token_file = Path(kaggle_json_path).expanduser().parent / "access_token"
     try:
         if token_file.is_file():
@@ -451,6 +456,7 @@ def _normalize_source_list(raw: Any) -> list[str]:
 
 class KaggleProvider:
     name = "kaggle"
+    provider_type = "kaggle"
 
     def __init__(
         self,
@@ -459,6 +465,7 @@ class KaggleProvider:
         max_slots: int = KAGGLE_DEFAULT_MAX_SLOTS,
         username: str | None = None,
         kaggle_json_path: str | Path = DEFAULT_KAGGLE_JSON_PATH,
+        credentials_file_only: bool = False,
         runner: CommandRunner | None = None,
         work_root: str | Path | None = None,
         rclone_config_path: str | Path | None = None,
@@ -469,7 +476,8 @@ class KaggleProvider:
         self.pool_name = pool_name
         self.max_slots = max_slots
         self.username = username
-        self.kaggle_json_path = Path(kaggle_json_path)
+        self.kaggle_json_path = Path(kaggle_json_path).expanduser()
+        self.credentials_file_only = credentials_file_only
         self.runner: CommandRunner = runner if runner is not None else SubprocessCommandRunner()
         self.work_root = Path(work_root).expanduser() if work_root is not None else None
         self.rclone_config_path = rclone_config_path
@@ -861,8 +869,11 @@ class KaggleProvider:
             kaggle_json_path=self.kaggle_json_path,
             env=self._env_override,
             default_username=self.username,
+            credentials_file_only=self.credentials_file_only,
         )
         if creds is None:
+            if self.credentials_file_only:
+                raise KaggleAuthError(f"No valid Kaggle credentials in {self.kaggle_json_path}")
             raise KaggleAuthError(
                 "Kaggle credentials not found in KAGGLE_USERNAME/KAGGLE_KEY, KAGGLE_API_TOKEN, or ~/.kaggle/kaggle.json",
                 provider_signal="auth_missing_credentials",
@@ -878,6 +889,10 @@ class KaggleProvider:
 
     def _build_cli_env(self, creds: KaggleCredentials) -> dict[str, str]:
         base = dict(os.environ if self._env_override is None else self._env_override)
+        if self.credentials_file_only:
+            base.pop("KAGGLE_KEY", None)
+            base.pop("KAGGLE_API_TOKEN", None)
+            base["KAGGLE_CONFIG_DIR"] = str(self.kaggle_json_path.parent)
         base["KAGGLE_USERNAME"] = creds.username
         if creds.key:
             base["KAGGLE_KEY"] = creds.key

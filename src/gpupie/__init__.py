@@ -26,6 +26,7 @@ from gpupie.models import (
     SkuSpec,
     SlotState,
     UsageEvent,
+    get_provider_type,
 )
 from gpupie.providers import (
     ColabProvider,
@@ -74,5 +75,6 @@ __all__ = [
     "SmokeResult",
     "UsageEvent",
     "classify_failure",
+    "get_provider_type",
     "run_provider_smoke",
 ]

@@ -250,11 +250,12 @@ class Ledger:
         self,
         *,
         provider: str | None = None,
+        providers: Sequence[str] | None = None,
         pool: str | None = None,
         since: str | datetime | None = None,
         until: str | datetime | None = None,
         now: datetime | None = None,
     ) -> SpendSummary:
         return self.spend.summarize_spend(
-            provider=provider, pool=pool, since=since, until=until, now=now
+            provider=provider, providers=providers, pool=pool, since=since, until=until, now=now
         )

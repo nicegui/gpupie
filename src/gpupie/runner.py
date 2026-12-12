@@ -18,7 +18,7 @@ from gpupie.lease_pool import LeasePool
 from gpupie.ledger import Ledger
 from gpupie.models import (
     AttemptRecord, AttemptState, AttemptStatus, FailureClass, Handle, JobSpec, JobState,
-    Lease, Provider, Quote, ReapableSlotProvider, RoutingPlan, RunResult, UsageEvent, utc_now,
+    Lease, Provider, Quote, ReapableSlotProvider, RoutingPlan, RunResult, UsageEvent, get_provider_type, utc_now,
 )
 from gpupie.router import Router
 from gpupie.scheduler import QueueScheduler
@@ -286,7 +286,8 @@ class JobRunner:
             extra["env"] = merged_env
             update["checkpointable"] = True
             entry = build_checkpoint_wrapper_cmd(entry, checkpoint)
-        bootstrap = parse_bootstrap_config(effective_spec, provider_name=quote.provider)
+        provider = self.router.get_provider(quote.provider)
+        bootstrap = parse_bootstrap_config(effective_spec, provider_name=get_provider_type(provider) or quote.provider)
         if bootstrap is not None:
             entry = build_bootstrap_wrapper_cmd(entry, bootstrap)
         if checkpoint is not None or bootstrap is not None:

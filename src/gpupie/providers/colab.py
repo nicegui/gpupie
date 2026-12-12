@@ -714,13 +714,17 @@ class ColabMCPClient:
 
 class ColabProvider:
     name = "colab"
+    provider_type = "colab"
 
     def __init__(
         self,
         *,
         client: ColabMCPClient | None = None,
         transport: MCPTransport | None = None,
-        adc_path: str | Path = DEFAULT_ADC_PATH,
+        name: str = "colab",
+        gcloud_config_dir: str | Path | None = None,
+        adc_path: str | Path | None = None,
+        token_cache_path: str | Path | None = None,
         mcp_url: str = MCP_URL,
         quota_project: str | None = None,
         rpc_timeout_sec: int = DEFAULT_RPC_TIMEOUT_SEC,
@@ -732,10 +736,24 @@ class ColabProvider:
         active_leases: Iterable[Lease] | None = None,
         rclone_config_path: str | Path | None = None,
     ) -> None:
-        self.client = client or ColabMCPClient(
-            adc_path=adc_path,
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Colab provider name must be non-empty")
+        self.name = name.strip()
+        self.gcloud_config_dir = Path(gcloud_config_dir).expanduser() if gcloud_config_dir else None
+        isolated_account = (
+            self.name != self.provider_type or self.gcloud_config_dir is not None or bool(adc_path)
+        )
+        if not adc_path and self.gcloud_config_dir:
+            adc_path = self.gcloud_config_dir / "application_default_credentials.json"
+        self.adc_path = Path(adc_path or DEFAULT_ADC_PATH).expanduser()
+        if quota_project is None:
+            quota_project = "" if isolated_account else DEFAULT_QUOTA_PROJECT
+        self.quota_project = quota_project
+        self.client = client if client is not None else ColabMCPClient(
+            token_manager=ColabTokenManager(
+                adc_path=self.adc_path, quota_project=self.quota_project, cache_path=token_cache_path,
+            ),
             mcp_url=mcp_url,
-            quota_project=quota_project,
             rpc_timeout_sec=rpc_timeout_sec,
             transport=transport,
         )
@@ -842,7 +860,11 @@ class ColabProvider:
                 ),
             ],
             supports_checkpoint=True,
-            extra={"forbidden_accelerators": sorted(FORBIDDEN_ACCELERATORS)},
+            extra={
+                "provider_type": self.provider_type,
+                "forbidden_accelerators": sorted(FORBIDDEN_ACCELERATORS),
+                **({"gcloud_config_dir": str(self.gcloud_config_dir)} if self.gcloud_config_dir else {}),
+            },
         )
 
     def quote(self, spec: JobSpec, state: QuotaState) -> Quote | Reject:

@@ -9,7 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from gpupie.classifier import classify_failure
-from gpupie.models import FailureClass, JobSpec, Provider, utc_now
+from gpupie.models import FailureClass, JobSpec, Provider, get_provider_type, utc_now
 from gpupie.runtime import Runtime
 
 
@@ -64,7 +64,7 @@ def _record_provider_cooldown(
 def _probe_provider(runtime: Runtime, provider: Provider) -> SmokeResult:
     started = time.perf_counter()
     try:
-        if provider.name == "local":
+        if get_provider_type(provider) == "local":
             proc = subprocess.run(
                 [sys.executable, "-c", "print('ok')"],
                 capture_output=True,
@@ -140,7 +140,8 @@ def _live_smoke_provider(runtime: Runtime, provider: Provider) -> SmokeResult:
     started = time.perf_counter()
     try:
         caps = provider.capabilities()
-        has_gpu = provider.name != "local" and any(s.gpu != "none" or s.vram_gb > 0 for s in caps.skus)
+        family = get_provider_type(provider)
+        has_gpu = family != "local" and any(s.gpu != "none" or s.vram_gb > 0 for s in caps.skus)
         entry = (
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]
             if has_gpu
@@ -152,6 +153,7 @@ def _live_smoke_provider(runtime: Runtime, provider: Provider) -> SmokeResult:
             est_minutes=1,
             max_minutes=3,
             allow=[provider.name],
+            deny=[p.name for p in runtime.providers if p.name not in (provider.name, family)],
             max_cash_usd=0.0,
         )
         run_result = runtime.runner.run(spec)
@@ -224,7 +226,9 @@ def run_provider_smoke(
 ) -> list[SmokeResult]:
     by_name = {provider.name: provider for provider in runtime.providers}
     mode: Literal["probe", "live"] = "live" if live else "probe"
-    names = [p.name for p in runtime.providers] if provider_names is None else list(provider_names)
+    names = list(by_name) if provider_names is None else list(dict.fromkeys(
+        name for token in provider_names for name in runtime.router.resolve_provider_names(token) or [token]
+    ))
 
     results: list[SmokeResult] = []
     for name in names:

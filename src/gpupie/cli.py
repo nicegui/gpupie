@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from gpupie.accounts import describe_provider_accounts, init_google_account
 from gpupie.mcp_server import GpupieMCPTools, run_mcp_server
 from gpupie.models import CodeRef, JobSpec, JobState, ResourceReq, RoutingPlan
 from gpupie.runtime import Runtime, build_runtime
@@ -376,6 +377,20 @@ def _format_sweep_list_table(sweeps: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _format_account_table(accounts: list[dict[str, Any]]) -> str:
+    columns = ("NAME", "TYPE", "SLOTS", "POOLS", "ACCOUNT SETTINGS")
+    rows = [columns]
+    for account in accounts:
+        settings = ", ".join(
+            f"{key}={value}" for key, value in account.items()
+            if key not in {"name", "provider_type", "max_slots", "pools"} and value != ""
+        )
+        rows.append((account["name"], account["provider_type"], str(account["max_slots"]),
+                     ", ".join(account["pools"]) or "-", settings or "-"))
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gpm")
     parser.add_argument("--db", type=str, default=None)
@@ -402,6 +417,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("quota")
     sub.add_parser("reap")
+
+    account = sub.add_parser("account").add_subparsers(dest="action", required=True)
+    account.add_parser("list").add_argument("--table", action="store_true")
+    init = account.add_parser("init")
+    init.add_argument("alias")
+    init.add_argument("--project", default="")
+    init.add_argument("--base-dir")
+    init.add_argument("--colab-cu", type=float, default=500.0)
+    init.add_argument("--gcp-usd", type=float, default=100.0)
+    init.add_argument("--instance", default="gpupie-l4")
+    init.add_argument("--base-snapshot", default="gpupie-l4-base-snap")
+    init.add_argument("--zone", default="us-central1-c")
+    init.add_argument("--provisioning-model", choices=("SPOT", "STANDARD"), default="SPOT")
+    init.add_argument("--no-colab", dest="include_colab", action="store_false")
+    init.add_argument("--no-gcp", dest="include_gcp", action="store_false")
+    init.add_argument("--yaml", action="store_true")
 
     p_spend = sub.add_parser("spend")
     p_spend.add_argument("--provider", type=str, default=None)
@@ -450,6 +481,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.command == "account" and args.action == "init":
+        try:
+            account = init_google_account(
+                args.alias, base_dir=args.base_dir, project=args.project, colab_cu=args.colab_cu,
+                gcp_usd=args.gcp_usd, instance=args.instance, base_snapshot=args.base_snapshot,
+                zone=args.zone, provisioning_model=args.provisioning_model,
+                include_colab=args.include_colab, include_gcp=args.include_gcp,
+            )
+        except ValueError as exc:
+            _print_json({"error": str(exc)})
+            return 2
+        if args.yaml:
+            print(account["pools_yaml_snippet"], end="")
+        else:
+            _print_json(account)
+        return 0
+
     if args.command == "mcp":
         run_mcp_server(db_path=args.db, pools_yaml=args.pools)
         return 0
@@ -469,6 +517,14 @@ def main(argv: list[str] | None = None) -> int:
 
     rt = build_runtime(db_path=args.db, pools_yaml=args.pools)
     tools = GpupieMCPTools(rt)
+
+    if args.command == "account":
+        accounts = describe_provider_accounts(rt.providers, rt.ledger)
+        if args.table:
+            print(_format_account_table(accounts))
+        else:
+            _print_json(accounts)
+        return 0
 
     if args.command == "submit":
         spec = _load_spec_from_args(args)

@@ -279,6 +279,7 @@ class GpupieRequestHandler(BaseHTTPRequestHandler):
                 try:
                     summary = self.server.runtime.ledger.summarize_spend(
                         provider=provider_arg,
+                        providers=self.server.runtime.router.resolve_provider_names(provider_arg),
                         pool=pool_arg,
                         since=since_arg,
                         until=until_arg,

@@ -532,6 +532,7 @@ console.log({prefix_js} + JSON.stringify(evalRes));
 
 class ModelScopeProvider:
     name = "modelscope"
+    provider_type = "modelscope"
 
     def __init__(
         self,

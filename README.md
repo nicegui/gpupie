@@ -93,6 +93,26 @@ gpm --pools ./pools.example.yaml --db ./ledger.db quota
 
 Local run files and collected outputs default to `~/.local/share/gpupie/runs` and `~/.local/share/gpupie/outputs`.
 
+## Multi-account configuration
+
+Give each Google AI Ultra account its own Google Cloud configuration directory. Run the following commands with your project IDs.
+
+```bash
+gpm account init ultra1 --project my-project-1
+gpm account init ultra2 --project my-project-2
+```
+
+Each command creates a private directory and prints JSON. Run the returned `login_commands` for the corresponding Google account. Use `--yaml` to print just the configuration. Merge entries under the existing `pools`, `providers`, and `slots` keys, or copy [pools.multi-account.example.yaml](pools.multi-account.example.yaml) to `~/.config/gpupie/pools.yaml`. Adjust project IDs, VM settings, CU grants, and USD budgets. The example disables the default Google providers so only the two named accounts serve Google jobs.
+
+```bash
+gpm account list --table
+gpm explain --entry 'python train.py' --gpu l4 --allow colab
+gpm smoke --provider colab-ultra2
+gpm spend --provider colab --table
+```
+
+`--allow colab` considers every Colab instance. Add `--deny colab-ultra2` to exclude one or use `--allow colab-ultra2` to pin the job. Smoke and spend filters accept the same family and instance names. Each instance has its own pool and slot limit. For additional SSH nodes, use `type: ssh_host` and set `host` on each entry.
+
 ## CLI commands
 
 | Command | Behavior |

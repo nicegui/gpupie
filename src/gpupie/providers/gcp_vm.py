@@ -283,6 +283,12 @@ def _prune_known_hosts_file(
     return removed
 
 
+def _resolve_vm_setting(value: str | None, env: Mapping[str, str], key: str, default: str) -> str:
+    if value is not None:
+        return value
+    return env.get(key, "").strip() or default
+
+
 def _resolve_provisioning_model(raw: str | None) -> str:
     value = (raw or "").strip() or os.environ.get("GPUPIE_GCP_PROVISIONING_MODEL", "").strip()
     model = value.upper() or GCP_VM_DEFAULT_PROVISIONING_MODEL
@@ -452,6 +458,7 @@ def fetch_gcp_billing_summary(
     service_description: str | None = None,
     runner: CommandRunner | Callable[..., CommandResult] | None = None,
     timeout_sec: float = 30.0,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any] | None:
     try:
         sql = build_gcp_billing_sql(
@@ -481,10 +488,8 @@ def fetch_gcp_billing_summary(
         runner if runner is not None else SubprocessCommandRunner(timeout_label="gcloud")
     )
     try:
-        if isinstance(active_runner, CommandRunner):
-            res = active_runner.run(cmd, timeout_sec=timeout_sec)
-        else:
-            res = active_runner(cmd, timeout_sec=timeout_sec)
+        run = active_runner.run if isinstance(active_runner, CommandRunner) else active_runner
+        res = run(cmd, timeout_sec=timeout_sec, env=env) if env else run(cmd, timeout_sec=timeout_sec)
     except Exception:
         return None
 
@@ -524,10 +529,15 @@ def _raise_for_gcloud_error(action: str, detail: str) -> None:
 
 class GcpVmProvider:
     name = "gcp_vm"
+    provider_type = "gcp_vm"
 
     def __init__(
         self,
         *,
+        name: str = "gcp_vm",
+        gcloud_config_dir: str | Path | None = None,
+        gcloud_config: str | None = None,
+        account: str | None = None,
         project: str | None = None,
         zone: str | None = None,
         instance: str | None = None,
@@ -569,21 +579,12 @@ class GcpVmProvider:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.project = (
-            project
-            if project is not None
-            else (os.environ.get("GPUPIE_GCP_PROJECT", "").strip() or GCP_VM_DEFAULT_PROJECT)
+        self._configure_account(
+            name=name, gcloud_config_dir=gcloud_config_dir, gcloud_config=gcloud_config,
+            account=account, project=project, billing_bq_table=billing_bq_table,
         )
-        self.zone = (
-            zone
-            if zone is not None
-            else (os.environ.get("GPUPIE_GCP_ZONE", "").strip() or GCP_VM_DEFAULT_ZONE)
-        )
-        self.instance = (
-            instance
-            if instance is not None
-            else (os.environ.get("GPUPIE_GCP_INSTANCE", "").strip() or GCP_VM_DEFAULT_INSTANCE)
-        )
+        self.zone = _resolve_vm_setting(zone, os.environ, "GPUPIE_GCP_ZONE", GCP_VM_DEFAULT_ZONE)
+        self.instance = _resolve_vm_setting(instance, os.environ, "GPUPIE_GCP_INSTANCE", GCP_VM_DEFAULT_INSTANCE)
         self.pool_name = pool_name
         self.sku_name = sku_name
         self.gpu = gpu
@@ -623,17 +624,7 @@ class GcpVmProvider:
         self.ssh_poll_interval_sec = float(ssh_poll_interval_sec)
         self.gcloud_bin = gcloud_bin
         self.bq_bin = bq_bin
-        raw_bq_table = (
-            billing_bq_table
-            if billing_bq_table is not None
-            else os.environ.get("GPUPIE_GCP_BILLING_BQ_TABLE", "")
-        )
-        self.billing_bq_table: str | None = raw_bq_table.strip() or None
-        raw_billing_service = (
-            billing_service
-            if billing_service is not None
-            else os.environ.get("GPUPIE_GCP_BILLING_SERVICE", "")
-        )
+        raw_billing_service = _resolve_vm_setting(billing_service, os.environ, "GPUPIE_GCP_BILLING_SERVICE", "")
         self.billing_service: str | None = raw_billing_service.strip() or None
         self.billing_use_net_cost = (
             bool(billing_use_net_cost)
@@ -655,6 +646,33 @@ class GcpVmProvider:
         self._monotonic = monotonic_fn
         self._lock = threading.Lock()
         self._runs: dict[str, TrackedSshRun] = {}
+
+    def _configure_account(
+        self,
+        *,
+        name: str,
+        gcloud_config_dir: str | Path | None,
+        gcloud_config: str | None,
+        account: str | None,
+        project: str | None,
+        billing_bq_table: str | None,
+    ) -> None:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("GCP VM provider name must be non-empty")
+        self.name = name.strip()
+        self.gcloud_config_dir = Path(gcloud_config_dir).expanduser() if gcloud_config_dir else None
+        self.gcloud_config = (gcloud_config or "").strip() or None
+        self.account = (account or "").strip() or None
+        isolated_account = (
+            self.name != self.provider_type
+            or self.gcloud_config_dir is not None
+            or self.gcloud_config is not None
+            or self.account is not None
+        )
+        account_env: Mapping[str, str] = {} if isolated_account else os.environ
+        self.project = _resolve_vm_setting(project, account_env, "GPUPIE_GCP_PROJECT", GCP_VM_DEFAULT_PROJECT)
+        raw_bq_table = _resolve_vm_setting(billing_bq_table, account_env, "GPUPIE_GCP_BILLING_BQ_TABLE", "")
+        self.billing_bq_table: str | None = raw_bq_table.strip() or None
 
     def capabilities(self) -> ProviderCaps:
         sku = SkuSpec(
@@ -684,6 +702,10 @@ class GcpVmProvider:
             skus=[sku],
             supports_checkpoint=True,
             extra={
+                "provider_type": self.provider_type,
+                **({"gcloud_config_dir": str(self.gcloud_config_dir)} if self.gcloud_config_dir else {}),
+                **({"gcloud_config": self.gcloud_config} if self.gcloud_config else {}),
+                **({"account": self.account} if self.account else {}),
                 "project": self.project,
                 "zone": self.zone,
                 "instance": self.instance,
@@ -999,6 +1021,7 @@ class GcpVmProvider:
                     invoice_month=invoice_month,
                     service_description=self.billing_service,
                     runner=self.runner,
+                    env=self._gcloud_env() or None,
                 )
             else:
                 summary = None
@@ -1043,6 +1066,16 @@ class GcpVmProvider:
             )
         ]
 
+    def _gcloud_env(self) -> dict[str, str]:
+        env: dict[str, str] = {}
+        if self.gcloud_config_dir:
+            env["CLOUDSDK_CONFIG"] = str(self.gcloud_config_dir)
+        if self.gcloud_config:
+            env["CLOUDSDK_ACTIVE_CONFIG_NAME"] = self.gcloud_config
+        if self.account:
+            env["CLOUDSDK_CORE_ACCOUNT"] = self.account
+        return env
+
     def _run_cmd(
         self,
         args: Sequence[str],
@@ -1051,6 +1084,7 @@ class GcpVmProvider:
         input_text: str | None = None,
         timeout_sec: float | None = None,
     ) -> CommandResult:
+        env = {**self._gcloud_env(), **(env or {})} or None
         if isinstance(self.runner, CommandRunner):
             return self.runner.run(args, env=env, input_text=input_text, timeout_sec=timeout_sec)
         return self.runner(list(args), env=env, input_text=input_text, timeout_sec=timeout_sec)

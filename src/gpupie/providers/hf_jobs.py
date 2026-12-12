@@ -618,6 +618,7 @@ class _TrackedRun:
 
 class HFJobsProvider:
     name = "hf_jobs"
+    provider_type = "hf_jobs"
 
     def __init__(
         self,
@@ -628,6 +629,7 @@ class HFJobsProvider:
         default_image: str = HF_JOBS_DEFAULT_IMAGE,
         namespace: str | None = None,
         token_path: str | Path = DEFAULT_HF_TOKEN_PATH,
+        credentials_file_only: bool = False,
         cli_bin: str = "hf",
         rclone_bin: str = "rclone",
         rclone_config_path: str | Path | None = None,
@@ -641,7 +643,8 @@ class HFJobsProvider:
                 self.rates_usd_per_hour[sku] = float(rate)
         self.default_image = default_image
         self.namespace = namespace
-        self.token_path = Path(token_path)
+        self.token_path = Path(token_path).expanduser()
+        self.credentials_file_only = credentials_file_only
         self.cli_bin = cli_bin
         self.rclone_bin = rclone_bin
         self.rclone_config_path = rclone_config_path
@@ -943,7 +946,7 @@ class HFJobsProvider:
         if not outputs:
             raw_logs = cached_logs
             if not raw_logs or HF_JOBS_OUTPUT_MARKER_BEGIN not in raw_logs:
-                token = resolve_hf_token(token_path=self.token_path)
+                token = self._resolve_token()
                 if token:
                     log_res = self.runner.run(
                         [self.cli_bin, "jobs", "logs", h.remote_id],
@@ -1024,9 +1027,14 @@ class HFJobsProvider:
             self._pending_usage.clear()
         return events
 
+    def _resolve_token(self) -> str | None:
+        return resolve_hf_token(token_path=self.token_path, env={} if self.credentials_file_only else None)
+
     def _require_token(self) -> str:
-        token = resolve_hf_token(token_path=self.token_path)
+        token = self._resolve_token()
         if not token:
+            if self.credentials_file_only:
+                raise HFJobsAuthError(f"No Hugging Face token in {self.token_path}")
             raise HFJobsAuthError()
         return token
 

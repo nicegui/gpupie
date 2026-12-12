@@ -1178,6 +1178,7 @@ class _TrackedRun:
 
 class ModalProvider:
     name = "modal"
+    provider_type = "modal"
 
     def __init__(
         self,

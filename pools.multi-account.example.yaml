@@ -1,0 +1,67 @@
+pools:
+  - name: colab-ultra1-cu
+    provider: colab-ultra1
+    unit: cu
+    granted: 500.0
+    safety_cap_ratio: 0.9
+    cash_equiv_rate: 0.1
+    est_demand_per_day: 5.0
+  - name: gcp_vm-ultra1-cash
+    provider: gcp_vm-ultra1
+    unit: usd
+    granted: 100.0
+    safety_cap_ratio: 0.9
+    cash_equiv_rate: 1.0
+    is_cash: true
+  - name: colab-ultra2-cu
+    provider: colab-ultra2
+    unit: cu
+    granted: 500.0
+    safety_cap_ratio: 0.9
+    cash_equiv_rate: 0.1
+    est_demand_per_day: 5.0
+  - name: gcp_vm-ultra2-cash
+    provider: gcp_vm-ultra2
+    unit: usd
+    granted: 100.0
+    safety_cap_ratio: 0.9
+    cash_equiv_rate: 1.0
+    is_cash: true
+
+providers:
+  colab: {type: colab, enabled: false}
+  gcp_vm: {type: gcp_vm, enabled: false}
+  colab-ultra1:
+    type: colab
+    pool: colab-ultra1-cu
+    gcloud_config_dir: ~/.config/gpupie/accounts/ultra1/gcloud
+    quota_project: my-project-1
+  gcp_vm-ultra1:
+    type: gcp_vm
+    pool: gcp_vm-ultra1-cash
+    gcloud_config_dir: ~/.config/gpupie/accounts/ultra1/gcloud
+    project: my-project-1
+    zone: us-central1-c
+    instance: gpupie-l4
+    base_snapshot: gpupie-l4-base-snap
+    provisioning_model: SPOT
+  colab-ultra2:
+    type: colab
+    pool: colab-ultra2-cu
+    gcloud_config_dir: ~/.config/gpupie/accounts/ultra2/gcloud
+    quota_project: my-project-2
+  gcp_vm-ultra2:
+    type: gcp_vm
+    pool: gcp_vm-ultra2-cash
+    gcloud_config_dir: ~/.config/gpupie/accounts/ultra2/gcloud
+    project: my-project-2
+    zone: us-central1-c
+    instance: gpupie-l4
+    base_snapshot: gpupie-l4-base-snap
+    provisioning_model: SPOT
+
+slots:
+  colab-ultra1: 1
+  gcp_vm-ultra1: 1
+  colab-ultra2: 1
+  gcp_vm-ultra2: 1

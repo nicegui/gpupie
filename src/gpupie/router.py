@@ -15,6 +15,7 @@ from gpupie.models import (
     RejectReason,
     RoutingPlan,
     SkuSpec,
+    get_provider_type,
     utc_now,
 )
 from gpupie.providers._shared.quoting import _URGENCY_ALPHA, compute_shadow_rate, evaluate_sku, gpu_matches
@@ -25,7 +26,9 @@ from gpupie.telemetry_advisor import (
 )
 
 
-def _build_recommended_action(spec: JobSpec, rejects: list[Reject]) -> dict[str, Any] | None:
+def _build_recommended_action(
+    spec: JobSpec, rejects: list[Reject], providers: dict[str, Provider] | None = None,
+) -> dict[str, Any] | None:
     if not rejects:
         return None
 
@@ -73,6 +76,7 @@ def _build_recommended_action(spec: JobSpec, rejects: list[Reject]) -> dict[str,
         blocked = list(dict.fromkeys(
             reject.provider for reject in rejects
             if reject.reason == RejectReason.DISALLOWED and reject.provider not in spec.allow
+            and (not providers or get_provider_type(providers.get(reject.provider)) not in spec.allow)
         ))
         if blocked:
             actions[RejectReason.DISALLOWED] = (
@@ -112,6 +116,12 @@ class Router:
     def get_provider(self, name: str) -> Provider | None:
         return self._by_name.get(name)
 
+    def resolve_provider_names(self, name: str | None) -> list[str] | None:
+        if not name or not name.strip():
+            return None
+        name = name.strip()
+        return [p.name for p in self.providers if name in (p.name, get_provider_type(p))] or [name]
+
     def slot_limits(self) -> dict[str, int]:
         limits = {provider.name: provider.capabilities().max_slots for provider in self.providers}
         for provider_name, override in self.ledger.slot_overrides.items():
@@ -139,7 +149,8 @@ class Router:
         rejects: list[Reject] = []
 
         for provider in self.providers:
-            if effective_spec.allow is not None and provider.name not in effective_spec.allow:
+            identities = {provider.name, get_provider_type(provider)}
+            if effective_spec.allow is not None and identities.isdisjoint(effective_spec.allow):
                 rejects.append(
                     Reject(
                         provider=provider.name,
@@ -149,7 +160,7 @@ class Router:
                 )
                 continue
 
-            if provider.name in effective_spec.deny:
+            if not identities.isdisjoint(effective_spec.deny):
                 rejects.append(
                     Reject(
                         provider=provider.name,
@@ -232,7 +243,7 @@ class Router:
 
         plan_extra: dict[str, Any] = {}
         if not filtered_quotes and rejects:
-            plan_extra["recommended_action"] = _build_recommended_action(effective_spec, rejects)
+            plan_extra["recommended_action"] = _build_recommended_action(effective_spec, rejects, self._by_name)
         if telemetry_advice is not None:
             plan_extra["telemetry_advice"] = telemetry_advice.to_dict()
             if filtered_quotes:
