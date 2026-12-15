@@ -715,13 +715,14 @@ class KaggleProvider:
                         if tracked.consecutive_429 <= 15:
                             cached = tracked.last_poll_status
                             fallback_state = cached.state if cached is not None else AttemptState.PENDING
+                            backoff_sec = min(240.0, self.poll_min_interval_sec * (2 ** min(tracked.consecutive_429 - 1, 3)))
                             backoff_status = AttemptStatus(
                                 state=fallback_state,
                                 elapsed_sec=elapsed,
                                 message=combined,
-                                extra={"kaggle_429_retry": tracked.consecutive_429},
+                                extra={"kaggle_429_retry": tracked.consecutive_429, "kaggle_429_backoff_sec": backoff_sec},
                             )
-                            tracked.last_poll_monotonic = time.monotonic()
+                            tracked.last_poll_monotonic = time.monotonic() + max(0.0, backoff_sec - self.poll_min_interval_sec)
                             tracked.last_poll_status = backoff_status
                             return backoff_status
             self._record_cli_error_log(h, combined)
