@@ -435,6 +435,8 @@ class _TrackedKaggleRun:
     cancel_error: str = ""
     active: bool = True
     reconciled: bool = False
+    last_poll_monotonic: float | None = None
+    last_poll_status: AttemptStatus | None = None
 
 
 def _normalize_source_list(raw: Any) -> list[str]:
@@ -471,6 +473,7 @@ class KaggleProvider:
         rclone_config_path: str | Path | None = None,
         kaggle_bin: str = "kaggle",
         cli_timeout_sec: float = KAGGLE_CLI_TIMEOUT_SEC,
+        poll_min_interval_sec: float | None = None,
         env: Mapping[str, str] | None = None,
     ) -> None:
         self.pool_name = pool_name
@@ -483,6 +486,11 @@ class KaggleProvider:
         self.rclone_config_path = rclone_config_path
         self.kaggle_bin = kaggle_bin
         self.cli_timeout_sec = cli_timeout_sec
+        self.poll_min_interval_sec = (
+            max(0.0, float(poll_min_interval_sec))
+            if poll_min_interval_sec is not None
+            else (15.0 if runner is None else 0.0)
+        )
         self._env_override = env
         self._lock = threading.Lock()
         self._runs: dict[str, _TrackedKaggleRun] = {}
@@ -653,6 +661,20 @@ class KaggleProvider:
                     message=tracked.cancel_error or "cancelled",
                     extra=extra,
                 )
+            if (
+                tracked is not None
+                and self.poll_min_interval_sec > 0.0
+                and tracked.last_poll_monotonic is not None
+                and tracked.last_poll_status is not None
+                and (time.monotonic() - tracked.last_poll_monotonic) < self.poll_min_interval_sec
+            ):
+                elapsed = max(0.0, time.monotonic() - tracked.started_monotonic)
+                return AttemptStatus(
+                    state=tracked.last_poll_status.state,
+                    elapsed_sec=elapsed,
+                    message=tracked.last_poll_status.message,
+                    extra=dict(tracked.last_poll_status.extra),
+                )
 
         creds = self._resolve_credentials()
         cli_env = self._build_cli_env(creds)
@@ -699,12 +721,18 @@ class KaggleProvider:
         norm = raw_status.lower()
 
         if norm in ("running", "queued", "pending", "submitted"):
-            return AttemptStatus(
+            status_obj = AttemptStatus(
                 state=AttemptState.RUNNING,
                 elapsed_sec=elapsed,
                 message=combined,
                 extra={"kaggle_status": raw_status},
             )
+            with self._lock:
+                tracked = self._runs.get(h.remote_id)
+                if tracked is not None:
+                    tracked.last_poll_monotonic = time.monotonic()
+                    tracked.last_poll_status = status_obj
+            return status_obj
 
         if norm in ("cancelacknowledged", "cancelled", "canceled", "cancelrequested"):
             self._mark_terminal(h, elapsed)
