@@ -437,6 +437,7 @@ class _TrackedKaggleRun:
     reconciled: bool = False
     last_poll_monotonic: float | None = None
     last_poll_status: AttemptStatus | None = None
+    consecutive_429: int = 0
 
 
 def _normalize_source_list(raw: Any) -> list[str]:
@@ -489,7 +490,7 @@ class KaggleProvider:
         self.poll_min_interval_sec = (
             max(0.0, float(poll_min_interval_sec))
             if poll_min_interval_sec is not None
-            else (15.0 if runner is None else 0.0)
+            else (20.0 if runner is None else 0.0)
         )
         self._env_override = env
         self._lock = threading.Lock()
@@ -706,6 +707,23 @@ class KaggleProvider:
                     message=combined,
                 )
             failure_class, signal = _classify_cli_failure_signal(combined)
+            if signal == "transient_kaggle_rate_limit" and self.poll_min_interval_sec > 0.0:
+                with self._lock:
+                    tracked = self._runs.get(h.remote_id)
+                    if tracked is not None:
+                        tracked.consecutive_429 += 1
+                        if tracked.consecutive_429 <= 5:
+                            cached = tracked.last_poll_status
+                            fallback_state = cached.state if cached is not None else AttemptState.PENDING
+                            backoff_status = AttemptStatus(
+                                state=fallback_state,
+                                elapsed_sec=elapsed,
+                                message=combined,
+                                extra={"kaggle_429_retry": tracked.consecutive_429},
+                            )
+                            tracked.last_poll_monotonic = time.monotonic()
+                            tracked.last_poll_status = backoff_status
+                            return backoff_status
             self._record_cli_error_log(h, combined)
             self._mark_terminal(h, elapsed)
             return AttemptStatus(
@@ -730,6 +748,7 @@ class KaggleProvider:
             with self._lock:
                 tracked = self._runs.get(h.remote_id)
                 if tracked is not None:
+                    tracked.consecutive_429 = 0
                     tracked.last_poll_monotonic = time.monotonic()
                     tracked.last_poll_status = status_obj
             return status_obj

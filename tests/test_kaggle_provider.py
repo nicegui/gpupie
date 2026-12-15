@@ -565,6 +565,30 @@ def test_poll_separates_rate_limit_and_session_capacity_from_quota(tmp_path: Pat
     assert classify_failure(st_rl.exit_code, st_rl.message, st_rl.provider_signal) == FailureClass.INFRA_TRANSIENT
     assert "429 Too Many Requests" in p_rl.logs(h_rl)
 
+    rl_backoff_runner = FakeKaggleRunner(
+        status_sequence=[
+            CommandResult(returncode=0, stdout='alice/gpupie-job has status "running"'),
+            CommandResult(returncode=1, stderr="429 Too Many Requests"),
+            CommandResult(returncode=0, stdout='alice/gpupie-job has status "complete"'),
+        ]
+    )
+    p_backoff = KaggleProvider(
+        runner=rl_backoff_runner,
+        work_root=tmp_path / "w_backoff",
+        env=env,
+        poll_min_interval_sec=20.0,
+    )
+    h_backoff = p_backoff.launch(spec)
+    assert p_backoff.poll(h_backoff).state == AttemptState.RUNNING
+    with p_backoff._lock:
+        p_backoff._runs[h_backoff.remote_id].last_poll_monotonic = 0.0
+    st_429 = p_backoff.poll(h_backoff)
+    assert st_429.state == AttemptState.RUNNING
+    assert st_429.extra.get("kaggle_429_retry") == 1
+    with p_backoff._lock:
+        p_backoff._runs[h_backoff.remote_id].last_poll_monotonic = 0.0
+    assert p_backoff.poll(h_backoff).state == AttemptState.SUCCEEDED
+
     cap_runner = FakeKaggleRunner(
         status_sequence=[
             CommandResult(returncode=1, stderr="Maximum number of active GPU sessions reached")
