@@ -1006,7 +1006,12 @@ class ColabProvider:
         except Exception as exc:
             logger.warning("best-effort delete_runtime(%s) failed: %s", runtime_name, exc)
 
-    def reap_orphans(self, active_leases: Iterable[Lease] | None = None) -> list[str]:
+    def reap_orphans(
+        self,
+        active_leases: Iterable[Lease] | None = None,
+        *,
+        force_untracked: bool = False,
+    ) -> list[str]:
         now = utc_now()
         protected: set[str] = set(self._active_runtimes)
         for runtime_name, lease in list(self._active_leases.items()):
@@ -1042,7 +1047,7 @@ class ColabProvider:
                 conn_info = rt.get("connectionInfo") if isinstance(rt.get("connectionInfo"), dict) else {}
                 expire_at = _parse_iso_timestamp(conn_info.get("expireTime") or conn_info.get("expire_time"))
                 is_stale = expire_at is not None and expire_at <= now
-            if is_incompatible or is_stale:
+            if is_incompatible or is_stale or force_untracked:
                 self.client.delete_runtime(name, allow_missing=True)
                 reaped.append(name)
         return reaped

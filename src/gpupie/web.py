@@ -189,13 +189,17 @@ def reap_all_providers(runtime: Runtime) -> dict[str, Any]:
     reaped: dict[str, list[str]] = {}
     errors: dict[str, str] = {}
     active_slots = runtime.runner.ledger.get_quota_state().slots
+    from .scheduler import reap_provider_orphans
+
     for provider in runtime.providers:
         slot = active_slots.get(provider.name)
-        if provider.name == "gcp_vm" and slot is not None and slot.active > 0:
+        slot_active = slot is not None and slot.active > 0
+        if slot_active:
             reaped[provider.name] = []
             continue
         try:
-            reaped[provider.name] = list(provider.reap_orphans())
+            res = reap_provider_orphans(provider, slot_active=slot_active)
+            reaped[provider.name] = res if res is not None else []
         except Exception as exc:
             reaped[provider.name] = []
             errors[provider.name] = str(exc)

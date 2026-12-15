@@ -490,7 +490,7 @@ class KaggleProvider:
         self.poll_min_interval_sec = (
             max(0.0, float(poll_min_interval_sec))
             if poll_min_interval_sec is not None
-            else (20.0 if runner is None else 0.0)
+            else (30.0 if runner is None else 0.0)
         )
         self._env_override = env
         self._lock = threading.Lock()
@@ -712,7 +712,7 @@ class KaggleProvider:
                     tracked = self._runs.get(h.remote_id)
                     if tracked is not None:
                         tracked.consecutive_429 += 1
-                        if tracked.consecutive_429 <= 5:
+                        if tracked.consecutive_429 <= 15:
                             cached = tracked.last_poll_status
                             fallback_state = cached.state if cached is not None else AttemptState.PENDING
                             backoff_status = AttemptStatus(

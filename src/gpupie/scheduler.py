@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -8,6 +9,16 @@ from gpupie.telemetry_advisor import check_low_pool_alerts
 
 if TYPE_CHECKING:
     from gpupie.runner import JobRunner
+
+
+def reap_provider_orphans(provider: Any, *, slot_active: bool) -> list[str] | None:
+    if slot_active:
+        return None
+    if getattr(provider, "provider_type", None) == "colab":
+        params = inspect.signature(provider.reap_orphans).parameters
+        if "force_untracked" in params:
+            return list(provider.reap_orphans(force_untracked=True))
+    return list(provider.reap_orphans())
 
 
 class QueueScheduler:
@@ -44,11 +55,13 @@ class QueueScheduler:
             active_slots = self.runner.ledger.get_quota_state().slots
             for provider in self.runner.router.providers:
                 slot = active_slots.get(provider.name)
-                if provider.name == "gcp_vm" and slot is not None and slot.active > 0:
+                slot_active = slot is not None and slot.active > 0
+                if slot_active:
                     reaped_orphans[provider.name] = []
                     continue
                 try:
-                    reaped_orphans[provider.name] = list(provider.reap_orphans())
+                    reaped = reap_provider_orphans(provider, slot_active=slot_active)
+                    reaped_orphans[provider.name] = reaped if reaped is not None else []
                 except Exception as exc:
                     reaped_orphans[provider.name] = []
                     errors[f"reap:{provider.name}"] = str(exc)
