@@ -41,7 +41,12 @@ class QueueScheduler:
         errors: dict[str, str] = {}
 
         if reap_providers:
+            active_slots = self.runner.ledger.get_quota_state().slots
             for provider in self.runner.router.providers:
+                slot = active_slots.get(provider.name)
+                if provider.name == "gcp_vm" and slot is not None and slot.active > 0:
+                    reaped_orphans[provider.name] = []
+                    continue
                 try:
                     reaped_orphans[provider.name] = list(provider.reap_orphans())
                 except Exception as exc:

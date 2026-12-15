@@ -188,7 +188,12 @@ def reap_all_providers(runtime: Runtime) -> dict[str, Any]:
     reaped_slots = runtime.runner.reap_stale_slots()
     reaped: dict[str, list[str]] = {}
     errors: dict[str, str] = {}
+    active_slots = runtime.runner.ledger.get_quota_state().slots
     for provider in runtime.providers:
+        slot = active_slots.get(provider.name)
+        if provider.name == "gcp_vm" and slot is not None and slot.active > 0:
+            reaped[provider.name] = []
+            continue
         try:
             reaped[provider.name] = list(provider.reap_orphans())
         except Exception as exc:
