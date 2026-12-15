@@ -787,6 +787,39 @@ def test_reap_orphans_preserves_recent_cpu_highmem_runtime() -> None:
     assert deleted == ["rt-cpu-standard-incompatible"]
 
 
+def test_reap_orphans_without_createtime_respects_connection_expire_time() -> None:
+    deleted: list[str] = []
+    future_exp = (utc_now() + timedelta(minutes=45)).isoformat()
+    past_exp = (utc_now() - timedelta(minutes=5)).isoformat()
+    runtimes = [
+        {
+            "name": "rt-active-no-createtime",
+            "state": "RUNNING",
+            "runtimeSpec": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_HIGHMEM"},
+            "connectionInfo": {"expireTime": future_exp},
+        },
+        {
+            "name": "rt-expired-no-createtime",
+            "state": "RUNNING",
+            "runtimeSpec": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_HIGHMEM"},
+            "connectionInfo": {"expireTime": past_exp},
+        },
+    ]
+
+    def fake_transport(name: str, args: dict[str, Any], timeout: int | None) -> tuple[bool, str, dict[str, Any] | None]:
+        if name == "list_runtimes":
+            return False, "{}", {"runtimes": runtimes}
+        if name == "delete_runtime":
+            deleted.append(str(args["name"]))
+            return False, "{}", {}
+        return False, "{}", {}
+
+    provider = ColabProvider(transport=fake_transport, orphan_max_age_sec=3600)
+    reaped = provider.reap_orphans()
+    assert reaped == ["rt-expired-no-createtime"]
+    assert deleted == ["rt-expired-no-createtime"]
+
+
 def test_launch_mid_setup_failure_deletes_new_and_reused_runtime() -> None:
     deleted: list[tuple[str, bool]] = []
     fail_delete = False

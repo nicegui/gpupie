@@ -1036,7 +1036,12 @@ class ColabProvider:
                 continue
             is_incompatible = name in incompatible_names
             created_at = _parse_iso_timestamp(rt.get("createTime") or rt.get("create_time"))
-            is_stale = created_at is None or (now - created_at).total_seconds() >= self.orphan_max_age_sec
+            if created_at is not None:
+                is_stale = (now - created_at).total_seconds() >= self.orphan_max_age_sec
+            else:
+                conn_info = rt.get("connectionInfo") if isinstance(rt.get("connectionInfo"), dict) else {}
+                expire_at = _parse_iso_timestamp(conn_info.get("expireTime") or conn_info.get("expire_time"))
+                is_stale = expire_at is not None and expire_at <= now
             if is_incompatible or is_stale:
                 self.client.delete_runtime(name, allow_missing=True)
                 reaped.append(name)
