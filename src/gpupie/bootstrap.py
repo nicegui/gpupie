@@ -111,9 +111,12 @@ def _build_packages_lines(cfg: BootstrapConfig) -> list[str]:
     )
     return [
         f"_GPUPIE_CACHE_DIR={cache_dir_expr}",
+        'if ! mkdir -p "$_GPUPIE_CACHE_DIR" 2>/dev/null || [ ! -w "$_GPUPIE_CACHE_DIR" ]; then',
+        '  _GPUPIE_CACHE_DIR="/tmp/gpupie_bootstrap"',
+        '  mkdir -p "$_GPUPIE_CACHE_DIR" || exit $?',
+        "fi",
         f'_GPUPIE_PIP_MARKER="$_GPUPIE_CACHE_DIR/pip_{pkg_hash}.ok"',
         'if [ ! -f "$_GPUPIE_PIP_MARKER" ]; then',
-        '  mkdir -p "$_GPUPIE_CACHE_DIR" || exit $?',
         "  if command -v uv >/dev/null 2>&1; then",
         f'    uv pip install -q {quoted_pkgs} || uv pip install -q --system --break-system-packages {quoted_pkgs} || python3 -m pip install -q --disable-pip-version-check --user --break-system-packages {quoted_pkgs} || exit $?',
         "  else",

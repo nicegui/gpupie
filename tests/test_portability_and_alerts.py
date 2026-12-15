@@ -289,6 +289,29 @@ def test_build_bootstrap_wrapper_cmd_package_cache_marker_skips_reinstall(tmp_pa
     assert len(lines_after_second) == 1
 
 
+def test_build_bootstrap_wrapper_cmd_falls_back_when_cache_dir_unwritable(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_uv.chmod(fake_uv.stat().st_mode | stat.S_IXUSR)
+
+    ro_parent = tmp_path / "ro"
+    ro_parent.mkdir()
+    ro_parent.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    try:
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["GPUPIE_CACHE_DIR"] = str(ro_parent / "cache")
+        cfg = BootstrapConfig(packages=["numpy"])
+        cmd = build_bootstrap_wrapper_cmd([sys.executable, "-c", "print('fallback_ok')"], cfg)
+        proc = subprocess.run(["bash", "-c", cmd[2]], env=env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert "fallback_ok" in proc.stdout
+    finally:
+        ro_parent.chmod(stat.S_IRWXU)
+
+
 def test_runner_bootstrap_wraps_after_checkpoint_without_mutating_spec(tmp_path: Path) -> None:
     ledger = Ledger(tmp_path / "ledger.db")
     ledger.upsert_pool(Pool(name="colab-cu", provider="colab", unit="cu", granted=100.0))
