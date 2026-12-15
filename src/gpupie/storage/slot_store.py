@@ -130,7 +130,8 @@ class SlotStore:
                 ):
                     reason = "pending_timeout"
                 elif (
-                    heartbeat_dt is not None
+                    not handle_id.startswith("pending-")
+                    and heartbeat_dt is not None
                     and (ts - heartbeat_dt).total_seconds() > heartbeat_timeout_sec
                 ):
                     reason = "heartbeat_timeout"
