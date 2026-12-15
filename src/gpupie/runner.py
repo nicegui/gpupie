@@ -211,7 +211,7 @@ class JobRunner:
         return {"job_id": job_id, "found": True, "committed": marker.exists(),
                 "outputs_uri": result.outputs_uri, "artifacts": result.artifacts}
     def reap_stale_slots(
-        self, pending_timeout_sec: int = 300, heartbeat_timeout_sec: int = 600,
+        self, pending_timeout_sec: int = 900, heartbeat_timeout_sec: int = 600,
         check_pid: bool = True, now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock:

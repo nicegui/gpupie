@@ -165,7 +165,7 @@ class Ledger:
 
     def reap_stale_slots(
         self,
-        pending_timeout_sec: int = 300,
+        pending_timeout_sec: int = 900,
         heartbeat_timeout_sec: int = 600,
         check_pid: bool = True,
         now: datetime | None = None,
