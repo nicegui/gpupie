@@ -87,9 +87,9 @@ _INVOICE_MONTH_RE = re.compile(r"^\d{4}(?:0[1-9]|1[0-2])$")
 _GCP_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _GCP_SERVICE_DESC_RE = re.compile(r"^[A-Za-z0-9 _./&()+-]{1,128}$")
 
+_AUTH_HTTP_CODE_RE = re.compile(r"\b(?:401|403)\b")
+
 _AUTH_ERROR_MARKERS: tuple[str, ...] = (
-    "401",
-    "403",
     "unauthorized",
     "forbidden",
     "unauthenticated",
@@ -506,7 +506,17 @@ def _sanitize_path_segment(raw: str) -> str:
 
 def _classify_gcloud_error(text: str) -> tuple[FailureClass, str]:
     lower = text.lower()
-    if any(marker in lower for marker in _AUTH_ERROR_MARKERS):
+    if any(
+        marker in lower
+        for marker in (
+            "connectioncreationerror",
+            "destination read failed",
+            "failed to connect to backend",
+            "iap_tunnel",
+        )
+    ):
+        return FailureClass.INFRA_TRANSIENT, "transient_iap_tunnel"
+    if _AUTH_HTTP_CODE_RE.search(lower) or any(marker in lower for marker in _AUTH_ERROR_MARKERS):
         return FailureClass.AUTH, "auth_gcloud_rejected"
     if any(marker in lower for marker in _QUOTA_ERROR_MARKERS):
         return FailureClass.QUOTA_EXHAUSTED, "quota_gcloud_rejected"
@@ -1432,6 +1442,11 @@ class GcpVmProvider:
             if res.returncode == 0 and "ready" in res.stdout:
                 return
             last_detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+            if "was not found" in last_detail.lower():
+                raise InfraTransientError(
+                    f"Instance {self.instance} disappeared while waiting for SSH: {last_detail}",
+                    provider_signal="transient_instance_not_found",
+                )
             if self._monotonic() >= deadline:
                 if stop_on_timeout:
                     self._maybe_stop_vm()
