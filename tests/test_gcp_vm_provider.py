@@ -923,3 +923,35 @@ def test_roaming_configuration_defaults_and_overrides(monkeypatch: pytest.Monkey
     with pytest.raises(ValueError, match="Invalid.*provisioning model"):
         GcpVmProvider(provisioning_model="preemptible")
 
+
+def test_remote_fetch_outputs_includes_code_dir_pull_globs(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    from gpupie.providers._shared.ssh_runtime import _REMOTE_FETCH_OUTPUTS_PY, fetch_file_outputs
+
+    out_dir = tmp_path / "out"
+    code_dir = tmp_path / "code"
+    (out_dir / "sub").mkdir(parents=True)
+    (code_dir / "results" / "runs").mkdir(parents=True)
+    (out_dir / "sub" / "from_out.json").write_text('{"src": "out"}', encoding="utf-8")
+    (code_dir / "results" / "runs" / "meta_stack.json").write_text('{"src": "code"}', encoding="utf-8")
+    (code_dir / "ignored.txt").write_text("ignore", encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _REMOTE_FETCH_OUTPUTS_PY,
+            str(out_dir),
+            '["sub/*.json", "results/runs/*.json"]',
+            str(code_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    dest = tmp_path / "dest"
+    written = fetch_file_outputs(json.loads(proc.stdout), str(dest), ["sub/*.json", "results/runs/*.json"])
+    assert sorted(written) == ["results/runs/meta_stack.json", "sub/from_out.json"]
+    assert (dest / "results" / "runs" / "meta_stack.json").read_text(encoding="utf-8") == '{"src": "code"}'
+

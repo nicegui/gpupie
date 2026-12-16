@@ -917,6 +917,7 @@ class GcpVmProvider:
         zone = self._resolve_zone(h)
         run_dir = self._resolve_run_dir(h)
         out_dir = f"{run_dir}/out"
+        code_dir = f"{run_dir}/code"
         with self._lock:
             tracked = self._runs.get(h.remote_id)
             pull_globs = (
@@ -929,7 +930,7 @@ class GcpVmProvider:
         try:
             remote_cmd = (
                 f"python3 -c {shlex.quote(_REMOTE_FETCH_OUTPUTS_PY)} "
-                f"{shlex.quote(out_dir)} {shlex.quote(json.dumps(pull_globs))}"
+                f"{shlex.quote(out_dir)} {shlex.quote(json.dumps(pull_globs))} {shlex.quote(code_dir)}"
             )
             res = self._run_ssh(remote_cmd, timeout_sec=120.0, zone=zone)
             if res.returncode != 0:

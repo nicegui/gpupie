@@ -143,18 +143,24 @@ import base64, fnmatch, json, os, pathlib, sys
 
 out_root = pathlib.Path(sys.argv[1]).resolve()
 globs = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else []
+code_root = pathlib.Path(sys.argv[3]).resolve() if len(sys.argv) > 3 and sys.argv[3] else None
 files = {}
-if out_root.is_dir():
-    for dp, dns, fns in os.walk(out_root):
+for idx, root_dir in enumerate((out_root, code_root)):
+    if root_dir is None or not root_dir.is_dir():
+        continue
+    if idx == 1 and not globs:
+        continue
+    for dp, dns, fns in os.walk(root_dir):
         dns[:] = sorted(d for d in dns if not (pathlib.Path(dp) / d).is_symlink())
         for fn in sorted(fns):
             fp = pathlib.Path(dp) / fn
             if fp.is_symlink() or not fp.is_file():
                 continue
-            rel = fp.relative_to(out_root).as_posix()
+            rel = fp.relative_to(root_dir).as_posix()
             if globs and not any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fn, pat) for pat in globs):
                 continue
-            files[rel] = base64.b64encode(fp.read_bytes()).decode("ascii")
+            if rel not in files:
+                files[rel] = base64.b64encode(fp.read_bytes()).decode("ascii")
 print(json.dumps(files))
 """.strip()
 
